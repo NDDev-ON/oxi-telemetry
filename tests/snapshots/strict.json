@@ -1,0 +1,441 @@
+{
+  "lines": [
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/orders/{id}",
+        "service_alias": "shop-api",
+        "status_class": "2xx",
+        "trace_id": "<trace of order>"
+      },
+      "request": "order",
+      "scope": "oxi_telemetry::axum_layer",
+      "severity": "INFO",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "component.not_ready",
+      "fields": {},
+      "request": "order",
+      "scope": "strict_snapshot",
+      "severity": "WARN",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {},
+      "request": "order",
+      "scope": "strict_snapshot",
+      "severity": "INFO",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {
+        "error_category": "not_found",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/<unmatched>",
+        "service_alias": "shop-api",
+        "status_class": "4xx",
+        "trace_id": "<trace of missing>"
+      },
+      "request": "missing",
+      "scope": "oxi_telemetry::axum_layer",
+      "severity": "INFO",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {
+        "error_category": "internal",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/broken",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of defect>"
+      },
+      "request": "defect",
+      "scope": "oxi_telemetry::axum_layer",
+      "severity": "ERROR",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {},
+      "request": "defect",
+      "scope": "strict_snapshot",
+      "severity": "ERROR",
+      "text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {},
+      "request": "defect",
+      "scope": "strict_snapshot",
+      "severity": "ERROR",
+      "text": ""
+    },
+    {
+      "event": "[REDACTED_EVENT]",
+      "fields": {
+        "error_category": "unknown",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/down",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of outage>"
+      },
+      "request": "outage",
+      "scope": "oxi_telemetry::axum_layer",
+      "severity": "ERROR",
+      "text": "[REDACTED_FREE_TEXT]"
+    }
+  ],
+  "lines of the SDK about itself": [],
+  "metrics": [
+    {
+      "name": "orders_created_total",
+      "points": [
+        {
+          "route_template": "/orders/{id}"
+        }
+      ],
+      "scope": "shop-worker"
+    }
+  ],
+  "profile": "strict",
+  "resource": {
+    "logs": {
+      "deployment.slot": "green",
+      "service.name": "shop-api",
+      "service.release_digest": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "service.version": "unknown"
+    },
+    "metrics": {
+      "deployment.slot": "green",
+      "service.name": "shop-api",
+      "service.release_digest": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "service.version": "unknown"
+    },
+    "traces": {
+      "deployment.slot": "green",
+      "service.name": "shop-api",
+      "service.release_digest": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "service.version": "unknown"
+    }
+  },
+  "sentry": [
+    {
+      "breadcrumbs": [],
+      "contexts": {},
+      "environment": "staging",
+      "exception": [],
+      "extra": {},
+      "level": null,
+      "logentry": null,
+      "logger": "strict_snapshot",
+      "message": "[REDACTED_FREE_TEXT]",
+      "names": [
+        "environment",
+        "event_id",
+        "logger",
+        "message",
+        "platform",
+        "release",
+        "sdk",
+        "tags",
+        "timestamp"
+      ],
+      "release": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "request": "defect",
+      "tags": {
+        "method": "GET",
+        "route_template": "/broken",
+        "service_alias": "shop-api",
+        "trace_id": "<trace of defect>"
+      },
+      "transaction": null
+    },
+    {
+      "breadcrumbs": [],
+      "contexts": {},
+      "environment": "staging",
+      "exception": [],
+      "extra": {},
+      "level": null,
+      "logentry": null,
+      "logger": "strict_snapshot",
+      "message": "[REDACTED_FREE_TEXT]",
+      "names": [
+        "environment",
+        "event_id",
+        "logger",
+        "message",
+        "platform",
+        "release",
+        "sdk",
+        "tags",
+        "timestamp"
+      ],
+      "release": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "request": "defect",
+      "tags": {
+        "method": "GET",
+        "route_template": "/broken",
+        "service_alias": "shop-api",
+        "trace_id": "<trace of defect>"
+      },
+      "transaction": null
+    },
+    {
+      "breadcrumbs": [],
+      "contexts": {
+        "Rust Tracing Fields (unknown)": {
+          "error_category": "internal",
+          "latency_bucket": "<bucket>",
+          "method": "GET",
+          "route_template": "/broken",
+          "service_alias": "shop-api",
+          "status_class": "5xx",
+          "trace_id": "<trace of defect>"
+        }
+      },
+      "environment": "staging",
+      "exception": [],
+      "extra": {},
+      "level": null,
+      "logentry": null,
+      "logger": "oxi_telemetry::axum_layer",
+      "message": "[REDACTED_FREE_TEXT]",
+      "names": [
+        "contexts",
+        "environment",
+        "event_id",
+        "logger",
+        "message",
+        "platform",
+        "release",
+        "sdk",
+        "tags",
+        "timestamp"
+      ],
+      "release": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "request": "defect",
+      "tags": {
+        "error_category": "internal",
+        "method": "GET",
+        "route_template": "/broken",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of defect>"
+      },
+      "transaction": null
+    },
+    {
+      "breadcrumbs": [],
+      "contexts": {
+        "Rust Tracing Fields (unknown)": {
+          "error_category": "unknown",
+          "latency_bucket": "<bucket>",
+          "method": "GET",
+          "route_template": "/down",
+          "service_alias": "shop-api",
+          "status_class": "5xx",
+          "trace_id": "<trace of outage>"
+        }
+      },
+      "environment": "staging",
+      "exception": [],
+      "extra": {},
+      "level": null,
+      "logentry": null,
+      "logger": "oxi_telemetry::axum_layer",
+      "message": "[REDACTED_FREE_TEXT]",
+      "names": [
+        "contexts",
+        "environment",
+        "event_id",
+        "logger",
+        "message",
+        "platform",
+        "release",
+        "sdk",
+        "tags",
+        "timestamp"
+      ],
+      "release": "sha256:5d41402abc4b2a76b9719d911017c592",
+      "request": "outage",
+      "tags": {
+        "error_category": "unknown",
+        "method": "GET",
+        "route_template": "/down",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of outage>"
+      },
+      "transaction": null
+    }
+  ],
+  "spans": [
+    {
+      "events": [
+        {
+          "fields": {},
+          "name": "[REDACTED_FREE_TEXT]"
+        },
+        {
+          "fields": {},
+          "name": "[REDACTED_FREE_TEXT]"
+        },
+        {
+          "fields": {
+            "latency_bucket": "<bucket>",
+            "method": "GET",
+            "route_template": "/orders/{id}",
+            "service_alias": "shop-api",
+            "status_class": "2xx",
+            "trace_id": "<trace of order>"
+          },
+          "name": "[REDACTED_FREE_TEXT]"
+        }
+      ],
+      "fields": {
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/orders/{id}",
+        "service_alias": "shop-api",
+        "status_class": "2xx",
+        "trace_id": "<trace of order>"
+      },
+      "kind": "SPAN_KIND_INTERNAL",
+      "links": [],
+      "name": "[REDACTED_FREE_TEXT]",
+      "request": "order",
+      "scope": "shop-api",
+      "status": "STATUS_CODE_UNSET",
+      "status text": ""
+    },
+    {
+      "events": [
+        {
+          "fields": {
+            "error_category": "not_found",
+            "latency_bucket": "<bucket>",
+            "method": "GET",
+            "route_template": "/<unmatched>",
+            "service_alias": "shop-api",
+            "status_class": "4xx",
+            "trace_id": "<trace of missing>"
+          },
+          "name": "[REDACTED_FREE_TEXT]"
+        }
+      ],
+      "fields": {
+        "error_category": "not_found",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/<unmatched>",
+        "service_alias": "shop-api",
+        "status_class": "4xx",
+        "trace_id": "<trace of missing>"
+      },
+      "kind": "SPAN_KIND_INTERNAL",
+      "links": [],
+      "name": "[REDACTED_FREE_TEXT]",
+      "request": "missing",
+      "scope": "shop-api",
+      "status": "STATUS_CODE_UNSET",
+      "status text": ""
+    },
+    {
+      "events": [
+        {
+          "fields": {},
+          "name": "[REDACTED_FREE_TEXT]"
+        },
+        {
+          "fields": {},
+          "name": "[REDACTED_FREE_TEXT]"
+        },
+        {
+          "fields": {
+            "error_category": "internal",
+            "latency_bucket": "<bucket>",
+            "method": "GET",
+            "route_template": "/broken",
+            "service_alias": "shop-api",
+            "status_class": "5xx",
+            "trace_id": "<trace of defect>"
+          },
+          "name": "[REDACTED_FREE_TEXT]"
+        }
+      ],
+      "fields": {
+        "error_category": "internal",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/broken",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of defect>"
+      },
+      "kind": "SPAN_KIND_INTERNAL",
+      "links": [],
+      "name": "[REDACTED_FREE_TEXT]",
+      "request": "defect",
+      "scope": "shop-api",
+      "status": "STATUS_CODE_ERROR",
+      "status text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "events": [
+        {
+          "fields": {
+            "error_category": "unknown",
+            "latency_bucket": "<bucket>",
+            "method": "GET",
+            "route_template": "/down",
+            "service_alias": "shop-api",
+            "status_class": "5xx",
+            "trace_id": "<trace of outage>"
+          },
+          "name": "[REDACTED_FREE_TEXT]"
+        }
+      ],
+      "fields": {
+        "error_category": "unknown",
+        "latency_bucket": "<bucket>",
+        "method": "GET",
+        "route_template": "/down",
+        "service_alias": "shop-api",
+        "status_class": "5xx",
+        "trace_id": "<trace of outage>"
+      },
+      "kind": "SPAN_KIND_INTERNAL",
+      "links": [],
+      "name": "[REDACTED_FREE_TEXT]",
+      "request": "outage",
+      "scope": "shop-api",
+      "status": "STATUS_CODE_ERROR",
+      "status text": "[REDACTED_FREE_TEXT]"
+    },
+    {
+      "events": [],
+      "fields": {
+        "route_template": "/orders/{id}"
+      },
+      "kind": "SPAN_KIND_INTERNAL",
+      "links": [],
+      "name": "[REDACTED_FREE_TEXT]",
+      "request": "outside a request",
+      "scope": "shop-worker",
+      "status": "STATUS_CODE_UNSET",
+      "status text": ""
+    }
+  ]
+}

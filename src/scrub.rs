@@ -1,0 +1,927 @@
+use std::borrow::Cow;
+use std::fmt;
+use std::net::Ipv6Addr;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::error::{ScrubError, TelemetryError};
+
+/// What stands in the place of free text that may not leave.
+pub(crate) const REPLACED_TEXT: &str = "[REDACTED_FREE_TEXT]";
+
+/// Scrubbing rule profile controlling secret and personal-data redaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrubProfile {
+    /// Redacts secrets, Bearer/Basic/API tokens, passwords, DSNs, age keys, PEM keys, JWTs,
+    /// query/JSON secrets, credentialed URLs, emails, and IPv4 literals.
+    #[default]
+    SecretsDefault,
+    /// Everything in [`Self::SecretsDefault`] plus IPv6 literals, international phone numbers,
+    /// payment card PANs, generic personal-data fields, Unicode NFKC/confusable normalization,
+    /// and free-text denial (`scrub_free_text` -> `[REDACTED_FREE_TEXT]`).
+    Strict,
+}
+
+impl ScrubProfile {
+    /// Canonical kebab-case profile name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecretsDefault => "secrets-default",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+impl fmt::Display for ScrubProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ScrubProfile {
+    type Err = TelemetryError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "secrets-default" => Ok(Self::SecretsDefault),
+            "strict" => Ok(Self::Strict),
+            other => Err(TelemetryError::InvalidCompliance(format!(
+                "unknown scrub profile '{other}'; expected one of: secrets-default, strict"
+            ))),
+        }
+    }
+}
+
+fn compile_builtin(name: &'static str, pattern: &str) -> Result<Regex, ScrubError> {
+    Regex::new(pattern).map_err(|err| ScrubError::InternalPattern {
+        name,
+        detail: err.to_string(),
+    })
+}
+
+struct CorePatterns {
+    pem_private_key: Regex,
+    sentry_dsn: Regex,
+    credentialed_url: Regex,
+    jwt: Regex,
+    query_secret: Regex,
+    json_secret: Regex,
+    auth_header: Regex,
+    auth_scheme: Regex,
+    kv_secret: Regex,
+    known_token: Regex,
+    email: Regex,
+    ipv4: Regex,
+}
+
+fn core_patterns() -> Result<&'static CorePatterns, ScrubError> {
+    static PATTERNS: OnceLock<Result<CorePatterns, String>> = OnceLock::new();
+    let res = PATTERNS.get_or_init(|| {
+        Ok(CorePatterns {
+            pem_private_key: compile_builtin(
+                "pem_private_key",
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            )
+            .map_err(|e| e.to_string())?,
+            sentry_dsn: compile_builtin(
+                "sentry_dsn",
+                r"https?://[a-fA-F0-9]{16,}@[A-Za-z0-9.-]*(?:ingest|sentry)[^/\s\x22']*/[0-9]+",
+            )
+            .map_err(|e| e.to_string())?,
+            credentialed_url: compile_builtin(
+                "credentialed_url",
+                r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@\x22'<>]+:[^/\s@\x22'<>]+)(@)",
+            )
+            .map_err(|e| e.to_string())?,
+            jwt: compile_builtin(
+                "jwt",
+                r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+            )
+            .map_err(|e| e.to_string())?,
+            query_secret: compile_builtin(
+                "query_secret",
+                r"(?i)([?&](?:token|access_token|refresh_token|id_token|api[_-]?key|apikey|key|secret|password|passwd|auth|authorization|sig|signature|code|session|session_id|jwt|dsn|cookie)=)([^&\s#\x22']+)",
+            )
+            .map_err(|e| e.to_string())?,
+            json_secret: compile_builtin(
+                "json_secret",
+                r#"(?i)("(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie|private[_-]?key|dsn|access[_-]?key|secret[_-]?key|refresh[_-]?token|access[_-]?token)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            auth_header: compile_builtin(
+                "auth_header",
+                r"(?i)(\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token|api[_-]?key|digest|hmac)\s+)?|\bauth\s*[:=]\s*(?:bearer|basic|token|api[_-]?key)\s+)(\S+)",
+            )
+            .map_err(|e| e.to_string())?,
+            auth_scheme: compile_builtin(
+                "auth_scheme",
+                r"(?i)(\bbearer\s+)([A-Za-z0-9._\-+/=]{4,})|(?i)(\bbasic\s+)([A-Za-z0-9+/=]{8,})",
+            )
+            .map_err(|e| e.to_string())?,
+            kv_secret: compile_builtin(
+                "kv_secret",
+                r"(?i)(\b(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|dsn|cookie|set-cookie|access[_-]?key|secret[_-]?key)\s*[:=]\s*)(\S+)",
+            )
+            .map_err(|e| e.to_string())?,
+            known_token: compile_builtin(
+                "known_token",
+                r"\b(?:ghp_|github_pat_|gho_|ghu_|ghs_|sntryu_|sntrys_|AGE-SECRET-KEY-[A-Z0-9-]*|sk-[A-Za-z0-9_-]*|xox[baprs]-|AKIA[0-9A-Z]{8,}|v4\.(?:public|local)\.)[A-Za-z0-9_\-.]{6,}\b|\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b",
+            )
+            .map_err(|e| e.to_string())?,
+            email: compile_builtin(
+                "email",
+                r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+            )
+            .map_err(|e| e.to_string())?,
+            ipv4: compile_builtin("ipv4", r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+                .map_err(|e| e.to_string())?,
+        })
+    });
+    match res {
+        Ok(p) => Ok(p),
+        Err(detail) => Err(ScrubError::InternalPattern {
+            name: "core_patterns",
+            detail: detail.clone(),
+        }),
+    }
+}
+
+struct StrictPatterns {
+    card_pan: Regex,
+    intl_phone: Regex,
+    json_phone: Regex,
+    json_name: Regex,
+    json_doc: Regex,
+    json_address: Regex,
+    json_sensitive: Regex,
+    doc_kv: Regex,
+    name_labeled: Regex,
+    address_labeled: Regex,
+    ipv6_candidate: Regex,
+}
+
+fn strict_patterns() -> Result<&'static StrictPatterns, ScrubError> {
+    static PATTERNS: OnceLock<Result<StrictPatterns, String>> = OnceLock::new();
+    let res = PATTERNS.get_or_init(|| {
+        Ok(StrictPatterns {
+            card_pan: compile_builtin("card_pan", r"\b(?:\d{4}[-\s]){3}\d{4}\b|\b\d{16}\b")
+                .map_err(|e| e.to_string())?,
+            intl_phone: compile_builtin(
+                "intl_phone",
+                r"\+[1-9]\d{0,2}[\s\-]?\(?\d{2,4}\)?[\s\-]?\d{2,4}[\s\-]?\d{2,4}(?:[\s\-]?\d{2,4})?\b",
+            )
+            .map_err(|e| e.to_string())?,
+            json_phone: compile_builtin(
+                "json_phone",
+                r#"(?i)("(?:phone|mobile|tel)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            json_name: compile_builtin(
+                "json_name",
+                r#"(?i)("(?:full[_-]?name|first[_-]?name|last[_-]?name|middle[_-]?name|surname)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            json_doc: compile_builtin(
+                "json_doc",
+                r#"(?i)("(?:passport|doc[_-]?number|document[_-]?number|id[_-]?card|ssn|national[_-]?id|tax[_-]?id)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            json_address: compile_builtin(
+                "json_address",
+                r#"(?i)("(?:address|street[_-]?address|registration[_-]?address)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            json_sensitive: compile_builtin(
+                "json_sensitive",
+                r#"(?i)("(?:birth[_-]?date|dob|card[_-]?number|iban|user[_-]?id|subject[_-]?id|client[_-]?id)"\s*:\s*")[^"]+(")"#,
+            )
+            .map_err(|e| e.to_string())?,
+            doc_kv: compile_builtin(
+                "doc_kv",
+                r"(?i)((?:passport|doc[_-]?number|document[_-]?number|id[_-]?card|ssn|national[_-]?id|tax[_-]?id)\s*[:=#]\s*)[A-Za-z0-9\-]{5,24}",
+            )
+            .map_err(|e| e.to_string())?,
+            name_labeled: compile_builtin(
+                "name_labeled",
+                r"(?i)((?:full[_-]?name|first[_-]?name|last[_-]?name)\s*[:=]\s*)([^\r\n,;\x22\}]+)",
+            )
+            .map_err(|e| e.to_string())?,
+            address_labeled: compile_builtin(
+                "address_labeled",
+                r"(?i)((?:address|street[_-]?address)\s*[:=]\s*)([^\r\n;\x22\}]+)",
+            )
+            .map_err(|e| e.to_string())?,
+            ipv6_candidate: compile_builtin(
+                "ipv6_candidate",
+                r"(?i)[0-9a-z_]*:[0-9a-z_:]*:[0-9a-z_:.]*",
+            )
+            .map_err(|e| e.to_string())?,
+        })
+    });
+    match res {
+        Ok(p) => Ok(p),
+        Err(detail) => Err(ScrubError::InternalPattern {
+            name: "strict_patterns",
+            detail: detail.clone(),
+        }),
+    }
+}
+
+struct VolatilePatterns {
+    veth: Regex,
+    bridge: Regex,
+    hex: Regex,
+    pid: Regex,
+}
+
+fn volatile_patterns() -> Result<&'static VolatilePatterns, ScrubError> {
+    static PATTERNS: OnceLock<Result<VolatilePatterns, String>> = OnceLock::new();
+    let res = PATTERNS.get_or_init(|| {
+        Ok(VolatilePatterns {
+            veth: compile_builtin("veth", r"(?i)\bveth[0-9a-f]+\b").map_err(|e| e.to_string())?,
+            bridge: compile_builtin("bridge", r"(?i)\bbr-[0-9a-f]+\b")
+                .map_err(|e| e.to_string())?,
+            hex: compile_builtin("hex", r"(?i)\b[0-9a-f]{12,64}\b").map_err(|e| e.to_string())?,
+            pid: compile_builtin("pid", r"(?i)\bpid[= ]\d+\b").map_err(|e| e.to_string())?,
+        })
+    });
+    match res {
+        Ok(p) => Ok(p),
+        Err(detail) => Err(ScrubError::InternalPattern {
+            name: "volatile_patterns",
+            detail: detail.clone(),
+        }),
+    }
+}
+
+/// Normalizes Unicode compatibility forms, dashes, non-breaking spaces, and zero-width characters
+/// so obfuscated identifiers cannot evade strict detectors.
+#[must_use]
+pub fn normalize_for_strict_scrub(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.nfkc() {
+        match ch {
+            // Strip zero-width and soft-hyphen obfuscators.
+            '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' => {}
+            // Normalize Unicode dashes to ASCII hyphen-minus.
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => {
+                out.push('-');
+            }
+            // Normalize non-breaking / thin / figure spaces to ASCII space.
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => {
+                out.push(' ');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_known_redaction_placeholder(val: &str, extra_placeholders: &[String]) -> bool {
+    let trimmed = val.trim_end_matches([',', ';', ')', '}', '"', '\'']);
+    matches!(
+        trimmed,
+        "[REDACTED]"
+            | "[REDACTED_PRIVATE_KEY]"
+            | "[REDACTED_DSN]"
+            | "[REDACTED_CREDENTIALS]"
+            | "[REDACTED_JWT]"
+            | "[REDACTED_TOKEN]"
+            | "[REDACTED_EMAIL]"
+            | "[REDACTED_IP]"
+            | "[REDACTED_CARD]"
+            | "[REDACTED_PHONE]"
+            | "[REDACTED_DOC_ID]"
+            | "[REDACTED_NAME]"
+            | "[REDACTED_ADDRESS]"
+            | REPLACED_TEXT
+            | "[REDACTED_CUSTOM]"
+    ) || extra_placeholders.iter().any(|p| p == trimmed)
+}
+
+fn scrub_ipv6_tokens(text: &str, candidate_regex: &Regex) -> String {
+    candidate_regex
+        .replace_all(text, |caps: &Captures<'_>| {
+            let matched = caps.get(0).map_or("", |m| m.as_str());
+            let core = matched.trim_end_matches('.');
+            let trailing_dots = &matched[core.len()..];
+
+            if is_valid_ipv6_literal(core) {
+                return format!("[REDACTED_IP]{trailing_dots}");
+            }
+
+            if let Some((label, rest)) = core.split_once(':')
+                && !label.is_empty()
+                && label.bytes().any(|b| !b.is_ascii_hexdigit())
+                && is_valid_ipv6_literal(rest)
+            {
+                return format!("{label}:[REDACTED_IP]{trailing_dots}");
+            }
+
+            matched.to_string()
+        })
+        .into_owned()
+}
+
+fn is_valid_ipv6_literal(candidate: &str) -> bool {
+    candidate.bytes().any(|b| b.is_ascii_hexdigit()) && Ipv6Addr::from_str(candidate).is_ok()
+}
+
+fn replace_preserving_placeholder<'a>(
+    regex: &Regex,
+    text: &'a str,
+    extra_placeholders: &[String],
+) -> Cow<'a, str> {
+    regex.replace_all(text, |caps: &Captures<'_>| {
+        let prefix = caps.get(1).map_or("", |m| m.as_str());
+        let value = caps.get(2).map_or("", |m| m.as_str());
+        if is_known_redaction_placeholder(value, extra_placeholders) {
+            format!("{prefix}{value}")
+        } else {
+            format!("{prefix}[REDACTED]")
+        }
+    })
+}
+
+fn replace_auth_scheme<'a>(
+    regex: &Regex,
+    text: &'a str,
+    extra_placeholders: &[String],
+) -> Cow<'a, str> {
+    regex.replace_all(text, |caps: &Captures<'_>| {
+        let (prefix, value) = if let (Some(p), Some(v)) = (caps.get(1), caps.get(2)) {
+            (p.as_str(), v.as_str())
+        } else if let (Some(p), Some(v)) = (caps.get(3), caps.get(4)) {
+            (p.as_str(), v.as_str())
+        } else {
+            return caps.get(0).map_or("", |m| m.as_str()).to_string();
+        };
+        if is_known_redaction_placeholder(value, extra_placeholders) {
+            format!("{prefix}{value}")
+        } else {
+            format!("{prefix}[REDACTED]")
+        }
+    })
+}
+
+/// Composable secret and personal-data scrubber supporting [`ScrubProfile::SecretsDefault`]
+/// and [`ScrubProfile::Strict`] with fail-closed custom key and named regex extensions.
+#[derive(Debug, Clone)]
+pub struct Scrubber {
+    profile: ScrubProfile,
+    extra_keys: Vec<String>,
+    extra_patterns: Vec<(Regex, String)>,
+    extra_placeholders: Vec<String>,
+}
+
+impl Scrubber {
+    /// Constructs a scrubber for the given profile, validating built-in patterns once.
+    pub fn new(profile: ScrubProfile) -> Result<Self, ScrubError> {
+        let _ = core_patterns()?;
+        match profile {
+            ScrubProfile::SecretsDefault => {}
+            ScrubProfile::Strict => {
+                let _ = strict_patterns()?;
+            }
+        }
+        Ok(Self {
+            profile,
+            extra_keys: Vec::new(),
+            extra_patterns: Vec::new(),
+            extra_placeholders: Vec::new(),
+        })
+    }
+
+    /// Constructs a scrubber with additional sensitive key names and custom regex patterns
+    /// (replaced with `[REDACTED_CUSTOM]`).
+    ///
+    /// Fails closed on any invalid regular expression; never silently drops broken rules.
+    pub fn with_extensions(
+        profile: ScrubProfile,
+        extra_keys: Vec<String>,
+        extra_patterns: Vec<String>,
+    ) -> Result<Self, ScrubError> {
+        let named = extra_patterns
+            .into_iter()
+            .map(|pattern| (pattern, "[REDACTED_CUSTOM]".to_owned()))
+            .collect();
+        Self::with_named_patterns(profile, extra_keys, named)
+    }
+
+    /// Constructs a scrubber with additional sensitive key names and custom `(regex, replacement)`
+    /// pairs validated fail-closed.
+    ///
+    /// Downstream wrappers can layer domain- or jurisdiction-specific rules without weakening
+    /// built-in denials. Every pattern must compile as a valid regular expression and every
+    /// replacement placeholder must be non-empty.
+    pub fn with_named_patterns(
+        profile: ScrubProfile,
+        extra_keys: Vec<String>,
+        extra_named_patterns: Vec<(String, String)>,
+    ) -> Result<Self, ScrubError> {
+        let mut base = Self::new(profile)?;
+        let mut compiled = Vec::with_capacity(extra_named_patterns.len());
+        let mut placeholders = Vec::new();
+        for (pattern, replacement) in extra_named_patterns {
+            let trimmed_replacement = replacement.trim();
+            if trimmed_replacement.is_empty() {
+                return Err(ScrubError::InvalidReplacement {
+                    pattern,
+                    reason: "replacement placeholder must be non-empty".to_owned(),
+                });
+            }
+            let regex = Regex::new(&pattern).map_err(|source| ScrubError::InvalidPattern {
+                pattern: pattern.clone(),
+                source,
+            })?;
+            if trimmed_replacement.starts_with('[') && trimmed_replacement.ends_with(']') {
+                placeholders.push(trimmed_replacement.to_owned());
+            }
+            compiled.push((regex, replacement));
+        }
+        base.extra_keys = extra_keys
+            .into_iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        base.extra_patterns = compiled;
+        base.extra_placeholders = placeholders;
+        Ok(base)
+    }
+
+    /// Returns the active [`ScrubProfile`].
+    #[must_use]
+    pub const fn profile(&self) -> ScrubProfile {
+        self.profile
+    }
+
+    /// Returns `true` if `key` is classified as sensitive under the active profile or extensions.
+    #[must_use]
+    pub fn is_sensitive_key(&self, key: &str) -> bool {
+        let lower = key.trim().to_lowercase();
+        if self.extra_keys.iter().any(|extra| extra == &lower) {
+            return true;
+        }
+        let base_sensitive = matches!(
+            lower.as_str(),
+            "email"
+                | "ip_address"
+                | "client_ip"
+                | "remote_addr"
+                | "x-forwarded-for"
+                | "x-real-ip"
+                | "username"
+                | "password"
+                | "passwd"
+                | "secret"
+                | "token"
+                | "authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-api-key"
+                | "api_key"
+                | "apikey"
+                | "dsn"
+                | "private_key"
+                | "access_key"
+                | "secret_key"
+                | "jwt"
+        ) || lower.contains("password")
+            || lower.contains("secret")
+            || lower.contains("token")
+            || lower.contains("authorization")
+            || lower.contains("cookie");
+
+        if base_sensitive {
+            return true;
+        }
+
+        match self.profile {
+            ScrubProfile::SecretsDefault => false,
+            ScrubProfile::Strict => matches!(
+                lower.as_str(),
+                "full_name"
+                    | "first_name"
+                    | "last_name"
+                    | "middle_name"
+                    | "surname"
+                    | "phone"
+                    | "mobile"
+                    | "tel"
+                    | "passport"
+                    | "document_number"
+                    | "doc_number"
+                    | "id_card"
+                    | "birth_date"
+                    | "dob"
+                    | "address"
+                    | "street_address"
+                    | "registration_address"
+                    | "card_number"
+                    | "iban"
+                    | "ssn"
+                    | "national_id"
+                    | "tax_id"
+                    | "user_id"
+                    | "subject_id"
+                    | "client_id"
+            ),
+        }
+    }
+
+    /// Returns `true` if `key` is an exact allowlisted LLM usage token-counter key whose
+    /// non-negative integer value may be preserved without redaction.
+    ///
+    /// Caller-configured `extra_keys` always take precedence (fail closed).
+    #[must_use]
+    pub fn is_numeric_token_counter_key(&self, key: &str) -> bool {
+        let lower = key.trim().to_lowercase();
+        if self.extra_keys.iter().any(|extra| extra == &lower) {
+            return false;
+        }
+        matches!(
+            lower.as_str(),
+            "tokens_in"
+                | "tokens_out"
+                | "tokens_cached"
+                | "input_tokens"
+                | "output_tokens"
+                | "cache_read_tokens"
+                | "cache_creation_tokens"
+        )
+    }
+
+    /// Redacts secrets and (under [`ScrubProfile::Strict`]) personal identifiers from arbitrary text.
+    #[must_use]
+    pub fn scrub_text(&self, text: &str) -> String {
+        let Ok(p) = core_patterns() else {
+            return "[REDACTED]".to_owned();
+        };
+
+        let normalized: Cow<'_, str> = match self.profile {
+            ScrubProfile::SecretsDefault => Cow::Borrowed(text),
+            ScrubProfile::Strict => Cow::Owned(normalize_for_strict_scrub(text)),
+        };
+
+        let s = p
+            .pem_private_key
+            .replace_all(&normalized, "[REDACTED_PRIVATE_KEY]");
+        let s = p.sentry_dsn.replace_all(&s, "[REDACTED_DSN]");
+        let s = p
+            .credentialed_url
+            .replace_all(&s, "${1}[REDACTED_CREDENTIALS]${3}");
+        let s = p.jwt.replace_all(&s, "[REDACTED_JWT]");
+        let s = replace_preserving_placeholder(&p.query_secret, &s, &self.extra_placeholders);
+        let s = p.json_secret.replace_all(&s, "${1}[REDACTED]${2}");
+        let s = replace_preserving_placeholder(&p.auth_header, &s, &self.extra_placeholders);
+        let s = replace_auth_scheme(&p.auth_scheme, &s, &self.extra_placeholders);
+        let s = replace_preserving_placeholder(&p.kv_secret, &s, &self.extra_placeholders);
+        let s = p.known_token.replace_all(&s, "[REDACTED_TOKEN]");
+        let s = p.email.replace_all(&s, "[REDACTED_EMAIL]");
+
+        // Scrub IPv6 before IPv4 under Strict so IPv4-mapped IPv6 addresses
+        // (e.g. ::ffff:192.0.2.1) redact cleanly as a single [REDACTED_IP].
+        let s = match self.profile {
+            ScrubProfile::SecretsDefault => s,
+            ScrubProfile::Strict => match strict_patterns() {
+                Ok(strict) => Cow::Owned(scrub_ipv6_tokens(&s, &strict.ipv6_candidate)),
+                Err(_) => return "[REDACTED]".to_owned(),
+            },
+        };
+
+        let mut out = p.ipv4.replace_all(&s, "[REDACTED_IP]").into_owned();
+
+        if self.profile == ScrubProfile::Strict {
+            let Ok(strict) = strict_patterns() else {
+                return "[REDACTED]".to_owned();
+            };
+            let s = strict
+                .json_phone
+                .replace_all(&out, "${1}[REDACTED_PHONE]${2}");
+            let s = strict.json_name.replace_all(&s, "${1}[REDACTED_NAME]${2}");
+            let s = strict.json_doc.replace_all(&s, "${1}[REDACTED_DOC_ID]${2}");
+            let s = strict
+                .json_address
+                .replace_all(&s, "${1}[REDACTED_ADDRESS]${2}");
+            let s = strict.json_sensitive.replace_all(&s, "${1}[REDACTED]${2}");
+            let s = strict.card_pan.replace_all(&s, "[REDACTED_CARD]");
+            let s = strict.intl_phone.replace_all(&s, "[REDACTED_PHONE]");
+            let s = strict.doc_kv.replace_all(&s, "${1}[REDACTED_DOC_ID]");
+            let s = strict.name_labeled.replace_all(&s, "${1}[REDACTED_NAME]");
+            out = strict
+                .address_labeled
+                .replace_all(&s, "${1}[REDACTED_ADDRESS]")
+                .into_owned();
+        }
+
+        for (regex, replacement) in &self.extra_patterns {
+            out = regex.replace_all(&out, replacement.as_str()).into_owned();
+        }
+
+        out
+    }
+
+    /// Denies arbitrary free text under [`ScrubProfile::Strict`].
+    ///
+    /// Under [`ScrubProfile::SecretsDefault`], runs [`Self::scrub_text`]; under
+    /// [`ScrubProfile::Strict`], returns `[REDACTED_FREE_TEXT]` because free text cannot be
+    /// scrubbed reliably for arbitrary personal names or unstructured details.
+    #[must_use]
+    pub fn scrub_free_text(&self, text: &str) -> String {
+        match self.profile {
+            ScrubProfile::SecretsDefault => self.scrub_text(text),
+            ScrubProfile::Strict => REPLACED_TEXT.to_owned(),
+        }
+    }
+
+    /// Scrubs a key-value pair, redacting the whole value when `key` is sensitive.
+    #[must_use]
+    pub fn scrub_kv(&self, key: &str, value: &str) -> String {
+        if self.is_sensitive_key(key) {
+            "[REDACTED]".to_owned()
+        } else {
+            self.scrub_text(value)
+        }
+    }
+
+    /// Scrubs a raw URL query string (`a=1&token=xyz`).
+    #[must_use]
+    pub fn scrub_query_string(&self, query: &str) -> String {
+        query
+            .split('&')
+            .map(|part| match part.split_once('=') {
+                Some((k, v)) => format!("{k}={}", self.scrub_kv(k, v)),
+                None => self.scrub_text(part),
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// Recursively scrubs a JSON value (objects, arrays, and strings).
+    #[must_use]
+    pub fn scrub_json(&self, val: &Value) -> Value {
+        match val {
+            Value::String(s) => Value::String(self.scrub_text(s)),
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.scrub_json(v)).collect()),
+            Value::Object(map) => {
+                let mut cleaned = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if self.is_numeric_token_counter_key(k)
+                        && matches!(v, Value::Number(n) if n.as_u64().is_some())
+                    {
+                        cleaned.insert(k.clone(), v.clone());
+                    } else if self.is_sensitive_key(k) {
+                        cleaned.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
+                    } else {
+                        cleaned.insert(k.clone(), self.scrub_json(v));
+                    }
+                }
+                Value::Object(cleaned)
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Detects whether a configuration or inventory string contains a plaintext secret literal.
+    #[must_use]
+    pub fn contains_secret_literal(text: &str) -> Option<&'static str> {
+        let Ok(p) = core_patterns() else {
+            return Some("internal_pattern_unavailable");
+        };
+        if p.pem_private_key.is_match(text) {
+            return Some("pem_private_key");
+        }
+        if p.sentry_dsn.is_match(text) {
+            return Some("sentry_dsn");
+        }
+        if p.credentialed_url.is_match(text) {
+            return Some("credentialed_url");
+        }
+        if p.jwt.is_match(text) {
+            return Some("jwt_literal");
+        }
+        if p.known_token.is_match(text) {
+            return Some("known_token");
+        }
+        if p.auth_header.is_match(text) || p.auth_scheme.is_match(text) {
+            return Some("auth_header_token");
+        }
+        if p.kv_secret.is_match(text) {
+            return Some("kv_secret_literal");
+        }
+        None
+    }
+
+    /// Normalizes volatile runtime identifiers for stable deduplication fingerprints.
+    #[must_use]
+    pub fn normalize_fingerprint(text: &str) -> String {
+        let Ok(p) = volatile_patterns() else {
+            return text.chars().take(120).collect();
+        };
+        let s = p.veth.replace_all(text, "veth<id>");
+        let s = p.bridge.replace_all(&s, "br-<id>");
+        let s = p.hex.replace_all(&s, "<hex>");
+        let s = p.pid.replace_all(&s, "pid=<n>");
+        s.chars().take(120).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn numeric_token_counter_allowlist_does_not_weaken_is_sensitive_key() {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault).expect("scrubber");
+
+        for key in [
+            "tokens_in",
+            "tokens_out",
+            "tokens_cached",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            " TOKENS_IN ",
+        ] {
+            assert!(
+                scrubber.is_sensitive_key(key),
+                "is_sensitive_key must remain true for '{key}'"
+            );
+            assert!(
+                scrubber.is_numeric_token_counter_key(key),
+                "is_numeric_token_counter_key must be true for '{key}'"
+            );
+            assert_eq!(
+                scrubber.scrub_kv(key, "12450"),
+                "[REDACTED]",
+                "string-only scrub_kv must remain fail-closed for '{key}'"
+            );
+        }
+
+        for non_counter in [
+            "token",
+            "access_token",
+            "api_token",
+            "auth_token",
+            "refresh_token",
+            "tokens_in_secret",
+            "my_tokens_in",
+        ] {
+            assert!(
+                scrubber.is_sensitive_key(non_counter),
+                "is_sensitive_key must remain true for '{non_counter}'"
+            );
+            assert!(
+                !scrubber.is_numeric_token_counter_key(non_counter),
+                "is_numeric_token_counter_key must be false for '{non_counter}'"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_json_preserves_non_negative_integer_token_counters_and_redacts_everything_else() {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault).expect("scrubber");
+        let secret_canary = concat!("sk-", "test-secret-canary-1234567890");
+
+        let payload = json!({
+            "tokens_in": 12450_i64,
+            "tokens_out": 890_i64,
+            "tokens_cached": 4000_i64,
+            "input_tokens": 0_i64,
+            "output_tokens": 0_i64,
+            "cache_read_tokens": 12_i64,
+            "cache_creation_tokens": 34_i64,
+            "nested": {
+                "tokens_in": 12450_i64,
+                "tokens_out": -1_i64,
+                "tokens_cached": 12.5_f64,
+                "input_tokens": true,
+                "output_tokens": [1, 2],
+                "cache_read_tokens": { "n": 1 },
+                "cache_creation_tokens": secret_canary
+            },
+            "token": 123_i64,
+            "access_token": 456_i64,
+            "api_token": "abc",
+            "auth_token": 0_i64
+        });
+
+        let cleaned = scrubber.scrub_json(&payload);
+        assert_eq!(cleaned["tokens_in"].as_u64(), Some(12450));
+        assert_eq!(cleaned["tokens_out"].as_u64(), Some(890));
+        assert_eq!(cleaned["tokens_cached"].as_u64(), Some(4000));
+        assert_eq!(cleaned["input_tokens"].as_u64(), Some(0));
+        assert_eq!(cleaned["output_tokens"].as_u64(), Some(0));
+        assert_eq!(cleaned["cache_read_tokens"].as_u64(), Some(12));
+        assert_eq!(cleaned["cache_creation_tokens"].as_u64(), Some(34));
+
+        assert_eq!(cleaned["nested"]["tokens_in"].as_u64(), Some(12450));
+        assert_eq!(cleaned["nested"]["tokens_out"], json!("[REDACTED]"));
+        assert_eq!(cleaned["nested"]["tokens_cached"], json!("[REDACTED]"));
+        assert_eq!(cleaned["nested"]["input_tokens"], json!("[REDACTED]"));
+        assert_eq!(cleaned["nested"]["output_tokens"], json!("[REDACTED]"));
+        assert_eq!(cleaned["nested"]["cache_read_tokens"], json!("[REDACTED]"));
+        assert_eq!(
+            cleaned["nested"]["cache_creation_tokens"],
+            json!("[REDACTED]")
+        );
+
+        assert_eq!(cleaned["token"], json!("[REDACTED]"));
+        assert_eq!(cleaned["access_token"], json!("[REDACTED]"));
+        assert_eq!(cleaned["api_token"], json!("[REDACTED]"));
+        assert_eq!(cleaned["auth_token"], json!("[REDACTED]"));
+
+        for bad_val in [
+            json!(secret_canary),
+            json!("12450"),
+            json!(-1_i64),
+            json!(12.5_f64),
+            json!(12.0_f64),
+            json!(true),
+            json!(null),
+            json!([12450]),
+            json!({"count": 12450}),
+        ] {
+            let out = scrubber.scrub_json(&json!({ "tokens_in": bad_val }));
+            assert_eq!(out["tokens_in"], json!("[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn extra_keys_override_numeric_token_counter_allowlist() {
+        let scrubber = Scrubber::with_extensions(
+            ScrubProfile::SecretsDefault,
+            vec!["tokens_in".to_owned()],
+            Vec::new(),
+        )
+        .expect("scrubber");
+
+        assert!(!scrubber.is_numeric_token_counter_key("tokens_in"));
+        assert!(!scrubber.is_numeric_token_counter_key(" TOKENS_IN "));
+        assert!(scrubber.is_numeric_token_counter_key("tokens_out"));
+
+        let cleaned = scrubber.scrub_json(&json!({
+            "tokens_in": 123_i64,
+            "tokens_out": 890_i64
+        }));
+        assert_eq!(cleaned["tokens_in"], json!("[REDACTED]"));
+        assert_eq!(cleaned["tokens_out"].as_u64(), Some(890));
+    }
+
+    #[test]
+    fn with_named_patterns_applies_custom_placeholders_and_fails_closed() {
+        let scrubber = Scrubber::with_named_patterns(
+            ScrubProfile::Strict,
+            vec!["member_code".to_owned()],
+            vec![
+                (
+                    r"\bTAX-\d{3}-\d{4}\b".to_owned(),
+                    "[REDACTED_TAX_ID]".to_owned(),
+                ),
+                (
+                    r"(?i)(member\s*=\s*)[A-Z0-9]{8}".to_owned(),
+                    "${1}[REDACTED_MEMBER]".to_owned(),
+                ),
+            ],
+        )
+        .expect("named patterns");
+
+        let input = "record TAX-123-4567 member=ABCD1234 ip=2001:db8::1";
+        let scrubbed = scrubber.scrub_text(input);
+        assert_eq!(
+            scrubbed,
+            "record [REDACTED_TAX_ID] member=[REDACTED_MEMBER] ip=[REDACTED_IP]"
+        );
+        // Strictly idempotent.
+        assert_eq!(scrubber.scrub_text(&scrubbed), scrubbed);
+        assert!(scrubber.is_sensitive_key("member_code"));
+
+        // Empty replacement fails closed.
+        let empty_err = Scrubber::with_named_patterns(
+            ScrubProfile::SecretsDefault,
+            Vec::new(),
+            vec![(r"\bFOO\b".to_owned(), "   ".to_owned())],
+        )
+        .expect_err("empty replacement must fail closed");
+        assert!(matches!(empty_err, ScrubError::InvalidReplacement { .. }));
+
+        // Malformed regex fails closed.
+        let regex_err = Scrubber::with_named_patterns(
+            ScrubProfile::SecretsDefault,
+            Vec::new(),
+            vec![("[broken".to_owned(), "[REDACTED_BROKEN]".to_owned())],
+        )
+        .expect_err("malformed regex must fail closed");
+        assert!(matches!(regex_err, ScrubError::InvalidPattern { .. }));
+    }
+}
