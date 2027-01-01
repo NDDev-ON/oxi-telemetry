@@ -33,7 +33,7 @@ use tonic::transport::ClientTlsConfig;
 use url::Url;
 
 use crate::compliance::{ComplianceProfile, TransferDecision};
-use crate::error::{PerimeterError, TelemetryError};
+use crate::error::{PerimeterError, TelemetryError, TlsError};
 use crate::event_names::{is_request_line, stays_local_under_strict};
 use crate::identity::ServiceIdentity;
 use crate::perimeter::{
@@ -41,7 +41,7 @@ use crate::perimeter::{
 };
 use crate::projection::{AllowlistProjection, is_safe_event_name};
 use crate::scrub::{REPLACED_TEXT, Scrubber};
-use crate::tls::build_aws_lc_client_config;
+use crate::tls::{ClientTlsIdentity, ClientTlsOptions, build_aws_lc_client_config_with_options};
 
 mod metric_export;
 
@@ -84,6 +84,12 @@ pub const OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_TRACES_
 pub const OTEL_EXPORTER_OTLP_METRICS_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL";
 /// Signal-specific OTLP logs protocol environment variable.
 pub const OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL";
+/// Standard OpenTelemetry environment variable pointing to a custom PEM CA certificate file.
+pub const OTEL_EXPORTER_OTLP_CERTIFICATE: &str = "OTEL_EXPORTER_OTLP_CERTIFICATE";
+/// Standard OpenTelemetry environment variable pointing to a client mTLS PEM certificate file.
+pub const OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE: &str = "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE";
+/// Standard OpenTelemetry environment variable pointing to a client mTLS PEM private key file.
+pub const OTEL_EXPORTER_OTLP_CLIENT_KEY: &str = "OTEL_EXPORTER_OTLP_CLIENT_KEY";
 
 /// Supported OTLP binary protobuf wire protocols.
 ///
@@ -198,6 +204,7 @@ impl ValidatedOtlpEndpoints {
 
 /// Configuration for OTLP HTTP/protobuf (`http/protobuf`) or gRPC (`grpc`) traces, logs, and metrics export.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OtlpConfig {
     /// Generic OTLP collector endpoint (e.g. `https://otel.tenant-a.example:4318` for HTTP/protobuf
     /// or `https://otel.tenant-a.example:4317` for gRPC).
@@ -228,6 +235,9 @@ pub struct OtlpConfig {
     pub enable_logs: bool,
     /// Enable OTLP metrics pipeline.
     pub enable_metrics: bool,
+    /// Optional custom CA root bundle and client mTLS identity (defaults to `webpki-roots` only
+    /// with no client certificate).
+    pub tls: ClientTlsOptions,
 }
 
 impl OtlpConfig {
@@ -252,6 +262,7 @@ impl OtlpConfig {
             enable_traces: true,
             enable_logs: true,
             enable_metrics: true,
+            tls: ClientTlsOptions::default(),
         }
     }
 
@@ -289,10 +300,43 @@ impl OtlpConfig {
         self
     }
 
+    /// Replaces the client TLS options used by both OTLP/HTTP and OTLP/gRPC exporters.
+    #[must_use]
+    pub fn with_tls_options(mut self, tls: ClientTlsOptions) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// Adds one or more custom PEM-encoded CA certificates in addition to `webpki-roots`.
+    #[must_use]
+    pub fn with_custom_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.tls = self.tls.with_custom_ca_pem(pem);
+        self
+    }
+
+    /// Trusts ONLY the provided custom PEM-encoded CA certificates (disabling `webpki-roots`).
+    #[must_use]
+    pub fn with_only_custom_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.tls = self.tls.with_only_custom_ca_pem(pem);
+        self
+    }
+
+    /// Configures an optional client mTLS certificate chain and zeroized private key identity.
+    #[must_use]
+    pub fn with_client_identity(mut self, identity: ClientTlsIdentity) -> Self {
+        self.tls = self.tls.with_client_identity(identity);
+        self
+    }
+
     /// Reads standard `OTEL_EXPORTER_OTLP_*` environment variables fail-closed.
     ///
     /// - Validates `OTEL_EXPORTER_OTLP_PROTOCOL` (and any signal-specific protocol overrides)
     ///   even when no endpoint is configured, rejecting `http/json` and unknown protocols.
+    /// - Reads optional `OTEL_EXPORTER_OTLP_CERTIFICATE` (exclusive custom CA bundle replacing
+    ///   `webpki-roots` per the OpenTelemetry exporter specification),
+    ///   `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and `OTEL_EXPORTER_OTLP_CLIENT_KEY` file paths
+    ///   fail-closed, rejecting half-configured client identities, unreadable/empty/oversized
+    ///   files, malformed PEM bundles, and mismatched client certificate/key pairs.
     /// - Defaults to [`OtlpProtocol::HttpProtobuf`] when `OTEL_EXPORTER_OTLP_PROTOCOL` is unset.
     /// - Returns `Ok(None)` when neither `OTEL_EXPORTER_OTLP_ENDPOINT` nor any signal-specific
     ///   endpoint env var is configured (no implicit loopback fallback).
@@ -337,6 +381,32 @@ impl OtlpConfig {
         }
 
         let protocol = resolved_protocol.unwrap_or(OtlpProtocol::HttpProtobuf);
+
+        let ca_cert_path = lookup_non_empty(OTEL_EXPORTER_OTLP_CERTIFICATE);
+        let client_cert_path = lookup_non_empty(OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE);
+        let client_key_path = lookup_non_empty(OTEL_EXPORTER_OTLP_CLIENT_KEY);
+
+        let mut tls = ClientTlsOptions::default();
+        let mut tls_configured = false;
+        if let Some(ca_path) = ca_cert_path {
+            tls = tls.with_only_custom_ca_file(&ca_path)?;
+            tls_configured = true;
+        }
+        match (client_cert_path, client_key_path) {
+            (Some(cert_path), Some(key_path)) => {
+                let identity = ClientTlsIdentity::from_pem_files(&cert_path, &key_path)?;
+                tls = tls.with_client_identity(identity);
+                tls_configured = true;
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(TlsError::IncompleteClientIdentity.into());
+            }
+            (None, None) => {}
+        }
+        if tls_configured {
+            tls.validate()?;
+        }
+
         let generic_endpoint = lookup_non_empty(OTEL_EXPORTER_OTLP_ENDPOINT);
         let traces_endpoint = lookup_non_empty(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT);
         let metrics_endpoint = lookup_non_empty(OTEL_EXPORTER_OTLP_METRICS_ENDPOINT);
@@ -351,7 +421,9 @@ impl OtlpConfig {
         }
 
         let has_generic = generic_endpoint.is_some();
-        let mut cfg = Self::new(generic_endpoint.unwrap_or_default()).with_protocol(protocol);
+        let mut cfg = Self::new(generic_endpoint.unwrap_or_default())
+            .with_protocol(protocol)
+            .with_tls_options(tls);
         cfg.traces_endpoint = traces_endpoint;
         cfg.metrics_endpoint = metrics_endpoint;
         cfg.logs_endpoint = logs_endpoint;
@@ -619,8 +691,9 @@ fn effective_shutdown_timeout(timeout: Duration) -> Duration {
 
 fn build_hardened_otlp_http_client(
     export_timeout: Duration,
+    tls_options: &ClientTlsOptions,
 ) -> Result<reqwest::Client, TelemetryError> {
-    let tls = build_aws_lc_client_config(&[b"http/1.1"])?;
+    let tls = build_aws_lc_client_config_with_options(&[b"http/1.1"], tls_options)?;
     let request_timeout = effective_export_timeout(export_timeout);
     let connect_timeout = request_timeout.min(DEFAULT_OTLP_CONNECT_TIMEOUT);
     reqwest::Client::builder()
@@ -1285,16 +1358,68 @@ pub fn build_otel_resource(identity: OtlpServiceIdentity<'_>, scrubber: &Scrubbe
     builder.build()
 }
 
-fn tonic_tls_for(validated: &ValidatedDestination) -> Option<ClientTlsConfig> {
-    if validated.scheme == "https" {
-        Some(
-            ClientTlsConfig::new()
-                .with_webpki_roots()
-                .domain_name(validated.host.clone()),
-        )
-    } else {
-        None
+pub(crate) fn validate_otlp_tls_for_endpoints(
+    tls: &ClientTlsOptions,
+    endpoints: &ValidatedOtlpEndpoints,
+) -> Result<(), TelemetryError> {
+    tls.validate()?;
+    if tls.is_customized() {
+        for dest in [
+            endpoints.traces.as_ref(),
+            endpoints.metrics.as_ref(),
+            endpoints.logs.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dest.scheme != "https" {
+                return Err(TlsError::ClientConfigBuild(format!(
+                    "custom TLS options (custom CA or client mTLS) cannot be used with insecure '{}://' OTLP destination '{}'",
+                    dest.scheme, dest.host
+                ))
+                .into());
+            }
+        }
     }
+    Ok(())
+}
+
+fn tonic_tls_for(
+    validated: &ValidatedDestination,
+    tls: &ClientTlsOptions,
+) -> Result<Option<ClientTlsConfig>, TelemetryError> {
+    let _ = build_aws_lc_client_config_with_options(&[b"h2"], tls)?;
+
+    if validated.scheme != "https" {
+        if tls.is_customized() {
+            return Err(TlsError::ClientConfigBuild(format!(
+                "custom TLS options (custom CA or client mTLS) cannot be used with insecure '{}://' OTLP destination '{}'",
+                validated.scheme, validated.host
+            ))
+            .into());
+        }
+        return Ok(None);
+    }
+
+    let domain = validated
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let mut cfg = ClientTlsConfig::new().domain_name(domain);
+    if !tls.replace_webpki_roots {
+        cfg = cfg.with_webpki_roots();
+    }
+    if let Some(ca_pem) = &tls.custom_ca_pem {
+        cfg = cfg.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+    }
+    if let Some(identity) = &tls.client_identity {
+        cfg = cfg.identity(tonic::transport::Identity::from_pem(
+            identity.cert_chain_pem(),
+            identity.private_key_pem(),
+        ));
+    }
+    Ok(Some(cfg))
 }
 
 fn derive_single_origin_endpoint(
@@ -1455,6 +1580,8 @@ pub(crate) fn build_providers(
     projection: Arc<AllowlistProjection>,
     resource: Resource,
 ) -> Result<OtlpProviders, TelemetryError> {
+    validate_otlp_tls_for_endpoints(&config.tls, validated_endpoints)?;
+
     for dest in [
         validated_endpoints.traces.as_ref(),
         validated_endpoints.metrics.as_ref(),
@@ -1493,7 +1620,10 @@ pub(crate) fn build_providers(
     };
 
     let shared_http_client = if any_enabled && config.protocol == OtlpProtocol::HttpProtobuf {
-        Some(build_hardened_otlp_http_client(export_timeout)?)
+        Some(build_hardened_otlp_http_client(
+            export_timeout,
+            &config.tls,
+        )?)
     } else {
         None
     };
@@ -1531,7 +1661,7 @@ pub(crate) fn build_providers(
                     .with_protocol(OtlpWireProtocol::Grpc)
                     .with_endpoint(dest.canonical_url.clone())
                     .with_timeout(export_timeout);
-                if let Some(tls) = tonic_tls_for(dest) {
+                if let Some(tls) = tonic_tls_for(dest, &config.tls)? {
                     builder = builder.with_tls_config(tls);
                 }
                 builder.build()
@@ -1595,7 +1725,7 @@ pub(crate) fn build_providers(
                     .with_protocol(OtlpWireProtocol::Grpc)
                     .with_endpoint(dest.canonical_url.clone())
                     .with_timeout(export_timeout);
-                if let Some(tls) = tonic_tls_for(dest) {
+                if let Some(tls) = tonic_tls_for(dest, &config.tls)? {
                     builder = builder.with_tls_config(tls);
                 }
                 builder.build()
@@ -1659,7 +1789,7 @@ pub(crate) fn build_providers(
                     .with_protocol(OtlpWireProtocol::Grpc)
                     .with_endpoint(dest.canonical_url.clone())
                     .with_timeout(export_timeout);
-                if let Some(tls) = tonic_tls_for(dest) {
+                if let Some(tls) = tonic_tls_for(dest, &config.tls)? {
                     builder = builder.with_tls_config(tls);
                 }
                 builder.build()
@@ -2307,7 +2437,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn tokio_otlp_http_client_enforces_protobuf_content_type_and_response_size_cap() {
-        let client = build_hardened_otlp_http_client(Duration::from_secs(2)).expect("http client");
+        let client =
+            build_hardened_otlp_http_client(Duration::from_secs(2), &ClientTlsOptions::default())
+                .expect("http client");
         let rt = shared_telemetry_runtime().expect("shared rt");
         let counters = Arc::new(DroppedSignalCounters::default());
         let otlp_client = TokioOtlpHttpClient::new(

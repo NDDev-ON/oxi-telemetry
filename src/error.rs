@@ -93,6 +93,7 @@ pub enum PerimeterError {
 
 /// TLS provider installation and client configuration errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TlsError {
     /// Another non-AWS-LC process-wide rustls CryptoProvider was already installed.
     #[error("a non-AWS-LC rustls CryptoProvider is already installed as the process default")]
@@ -101,4 +102,39 @@ pub enum TlsError {
     /// Failed to construct an explicit AWS-LC rustls ClientConfig.
     #[error("failed to build AWS-LC rustls ClientConfig: {0}")]
     ClientConfigBuild(String),
+
+    /// Custom CA PEM bundle could not be parsed or contained invalid certificate entries.
+    #[error("invalid custom CA certificate PEM: {0}")]
+    InvalidCaPem(String),
+
+    /// No trusted root certificates were available (for example, `replace_webpki_roots` without a custom CA bundle or an empty CA bundle).
+    #[error("TLS root certificate store is empty")]
+    EmptyCaBundle,
+
+    /// Client mTLS certificate chain PEM could not be parsed or contained invalid certificates.
+    #[error("invalid client mTLS certificate PEM: {0}")]
+    InvalidClientCertPem(String),
+
+    /// Client mTLS private key PEM could not be parsed, was missing, or contained extra key blocks.
+    #[error("invalid client mTLS private key PEM: {0}")]
+    InvalidClientKeyPem(String),
+
+    /// Client mTLS certificate chain and private key were rejected as an invalid identity (for example, key mismatch or unsupported key format).
+    #[error("invalid client mTLS identity: {0}")]
+    InvalidClientIdentity(String),
+
+    /// Only one half of a client mTLS identity (certificate without key or key without certificate) was configured.
+    #[error(
+        "incomplete client mTLS identity: both client certificate and private key must be configured together"
+    )]
+    IncompleteClientIdentity,
+
+    /// Reading a TLS certificate or private key file from disk failed or exceeded safety bounds.
+    #[error("failed to read TLS {kind} file: {detail}")]
+    TlsFileRead {
+        /// Kind of TLS material being read (for example `"CA certificate"`, `"client certificate"`, or `"client private key"`).
+        kind: &'static str,
+        /// Safe error description without file contents.
+        detail: String,
+    },
 }
