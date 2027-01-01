@@ -22,9 +22,11 @@ use oxi_telemetry::{
     ComplianceProfile, DestinationKind, OTEL_EXPORTER_OTLP_CERTIFICATE,
     OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, OTEL_EXPORTER_OTLP_CLIENT_KEY,
     OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_PROTOCOL, OTLP_HTTP_CONTENT_TYPE_PROTOBUF,
-    OtlpConfig, OtlpProviders, OtlpServiceIdentity, ResidencyRegion, TelemetryConfig,
-    TelemetryError, TelemetryPerimeter, TlsError, build_aws_lc_client_config_with_options,
+    OtlpConfig, OtlpProviders, OtlpServiceIdentity, ResidencyRegion, ScrubProfile, Scrubber,
+    TelemetryConfig, TelemetryError, TelemetryPerimeter, TlsError,
+    build_aws_lc_client_config_with_options, build_otlp_providers,
     build_otlp_providers_with_endpoints, install_aws_lc_provider,
+    validate_destination_with_proxy_env,
 };
 use prost::Message as _;
 use support::tls::{
@@ -232,6 +234,51 @@ async fn default_webpki_only_rejects_private_ca_server_on_http_and_grpc() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exclusive_custom_ca_rejects_server_signed_by_different_ca_on_http_and_grpc() {
+    let pki = TestPki::shared();
+
+    // Configure ONLY `client_ca_pem` (not `server_ca_pem`) against servers presenting
+    // `server_cert_pem` signed by `server_ca_pem`.
+    let http_server = MtlsHttpServer::start(pki, false).expect("start HTTPS server");
+    let http_cfg = isolated_loopback_config(
+        http_server.addr(),
+        OtlpConfig::http_protobuf(format!("https://{}", http_server.addr()))
+            .with_only_custom_ca_pem(pki.client_ca_pem.clone()),
+    );
+    emit_correlated_signals_and_shutdown(&http_cfg).await;
+    assert!(
+        http_server.requests().is_empty(),
+        "exclusive wrong CA must reject server signed by a different CA on OTLP/HTTP"
+    );
+    assert_eq!(http_server.handshakes_ok(), 0);
+    assert!(http_server.handshakes_failed() >= 1);
+
+    let grpc_probe = MtlsGrpcHandshakeProbe::start(pki, false).expect("start gRPC handshake probe");
+    let grpc_probe_cfg = isolated_loopback_config(
+        grpc_probe.addr(),
+        OtlpConfig::new(format!("https://{}", grpc_probe.addr()))
+            .with_only_custom_ca_pem(pki.client_ca_pem.clone()),
+    );
+    emit_correlated_signals_and_shutdown(&grpc_probe_cfg).await;
+    assert_eq!(grpc_probe.handshakes_ok(), 0);
+    assert!(grpc_probe.handshakes_failed() >= 1);
+
+    let grpc_server = MtlsGrpcServer::start(pki, false)
+        .await
+        .expect("start tonic gRPC server");
+    let grpc_cfg = isolated_loopback_config(
+        grpc_server.addr(),
+        OtlpConfig::new(format!("https://{}", grpc_server.addr()))
+            .with_only_custom_ca_pem(pki.client_ca_pem.clone()),
+    );
+    emit_correlated_signals_and_shutdown(&grpc_cfg).await;
+    assert!(
+        grpc_server.requests().is_empty(),
+        "exclusive wrong CA must reject server signed by a different CA on OTLP/gRPC"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_ca_without_client_cert_fails_against_mtls_server_on_http_and_grpc() {
     let pki = TestPki::shared();
 
@@ -378,8 +425,8 @@ async fn custom_ca_and_valid_mtls_succeeds_over_loopback_http_and_grpc_with_ip_s
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
     );
 
-    // 3. Env-var PEM file loading (`OTEL_EXPORTER_OTLP_*`, additive CA + SEC1 EC key) parity
-    //    across BOTH OTLP/HTTP (`http/protobuf`) and OTLP/gRPC (`grpc`).
+    // 3. Env-var PEM file loading (`OTEL_EXPORTER_OTLP_*`, exclusive custom CA per OTel spec +
+    //    SEC1 EC key) parity across BOTH OTLP/HTTP (`http/protobuf`) and OTLP/gRPC (`grpc`).
     let pem_dir = TempPemDir::new("env-mtls");
     let ca_file = pem_dir.write_file("ca.pem", &pki.server_ca_pem);
     let cert_file = pem_dir.write_file("client.crt.pem", &pki.client_cert_pem);
@@ -397,7 +444,10 @@ async fn custom_ca_and_valid_mtls_succeeds_over_loopback_http_and_grpc_with_ip_s
     })
     .expect("from_env_with valid TLS files for HTTP")
     .expect("configured HTTP OtlpConfig");
-    assert!(!env_http_otlp.tls.replace_webpki_roots);
+    assert!(
+        env_http_otlp.tls.replace_webpki_roots,
+        "OTEL_EXPORTER_OTLP_CERTIFICATE must enforce exclusive custom CA trust"
+    );
     let env_http_cfg = isolated_loopback_config(http_server_env.addr(), env_http_otlp);
     emit_correlated_signals_and_shutdown(&env_http_cfg).await;
 
@@ -424,7 +474,10 @@ async fn custom_ca_and_valid_mtls_succeeds_over_loopback_http_and_grpc_with_ip_s
     })
     .expect("from_env_with valid TLS files for gRPC")
     .expect("configured gRPC OtlpConfig");
-    assert!(!env_grpc_otlp.tls.replace_webpki_roots);
+    assert!(
+        env_grpc_otlp.tls.replace_webpki_roots,
+        "OTEL_EXPORTER_OTLP_CERTIFICATE must enforce exclusive custom CA trust"
+    );
     let env_grpc_cfg = isolated_loopback_config(grpc_server_env.addr(), env_grpc_otlp);
     emit_correlated_signals_and_shutdown(&env_grpc_cfg).await;
 
@@ -434,6 +487,171 @@ async fn custom_ca_and_valid_mtls_succeeds_over_loopback_http_and_grpc_with_ip_s
         "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
     );
+
+    // 4. Multi-cert client chain `[leaf, intermediate]` and RSA PKCS#1 client key over real mTLS.
+    let mut valid_chain_pem = pki.chained_client_cert_pem.clone();
+    valid_chain_pem.extend_from_slice(&pki.client_intermediate_cert_pem);
+    let chained_identity =
+        ClientTlsIdentity::from_pem(valid_chain_pem, pki.chained_client_key_pem.clone());
+
+    let http_server_chain = MtlsHttpServer::start(pki, true).expect("start chain mTLS HTTP server");
+    let chain_http_cfg = isolated_loopback_config(
+        http_server_chain.addr(),
+        OtlpConfig::http_protobuf(format!("https://{}", http_server_chain.addr()))
+            .with_only_custom_ca_pem(pki.server_ca_pem.clone())
+            .with_client_identity(chained_identity),
+    );
+    emit_correlated_signals_and_shutdown(&chain_http_cfg).await;
+    assert!(http_server_chain.handshakes_ok() >= 1);
+    assert_eq!(http_server_chain.handshakes_failed(), 0);
+    assert_correlated_signals_decoded(
+        &http_server_chain.requests(),
+        "/v1/traces",
+        "/v1/logs",
+        "/v1/metrics",
+    );
+
+    let rsa_identity = ClientTlsIdentity::from_pem(
+        pki.rsa_client_cert_pem.clone(),
+        pki.rsa_client_key_pkcs1_pem.clone(),
+    );
+    let grpc_server_rsa = MtlsGrpcServer::start(pki, true)
+        .await
+        .expect("start RSA PKCS#1 mTLS gRPC server");
+    let rsa_grpc_cfg = isolated_loopback_config(
+        grpc_server_rsa.addr(),
+        OtlpConfig::new(format!("https://{}", grpc_server_rsa.addr()))
+            .with_custom_ca_pem(pki.server_ca_pem.clone())
+            .with_client_identity(rsa_identity),
+    );
+    emit_correlated_signals_and_shutdown(&rsa_grpc_cfg).await;
+    assert_correlated_signals_decoded(
+        &grpc_server_rsa.requests(),
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+    );
+}
+
+#[test]
+fn custom_tls_options_fail_closed_against_plaintext_http_endpoints_on_http_and_grpc() {
+    let pki = TestPki::shared();
+    let valid_identity = ClientTlsIdentity::from_pem(
+        pki.client_cert_pem.clone(),
+        pki.client_key_pkcs8_pem.clone(),
+    );
+
+    // Default (uncustomized) TLS options remain valid on plaintext loopback HTTP/gRPC endpoints.
+    for otlp in [
+        OtlpConfig::http_protobuf("http://127.0.0.1:4318"),
+        OtlpConfig::new("http://127.0.0.1:4317"),
+    ] {
+        let mut cfg = TelemetryConfig::offline(
+            "plain-api",
+            ComplianceProfile::None,
+            TelemetryPerimeter::SharedInfra,
+        );
+        cfg.enable_network = true;
+        cfg.otlp = Some(otlp);
+        cfg.validate()
+            .expect("default ClientTlsOptions must remain allowed on plaintext loopback");
+    }
+
+    // Any customized TLS setting (additive CA, exclusive CA, or client mTLS) MUST fail closed
+    // pre-network on plaintext `http://` destinations in BOTH `TelemetryConfig::validate()` and
+    // direct `build_otlp_providers()`.
+    let custom_variants = [
+        ClientTlsOptions::default().with_custom_ca_pem(pki.server_ca_pem.clone()),
+        ClientTlsOptions::default().with_only_custom_ca_pem(pki.server_ca_pem.clone()),
+        ClientTlsOptions::default().with_client_identity(valid_identity),
+    ];
+
+    let validated_http = validate_destination_with_proxy_env(
+        &TelemetryPerimeter::SharedInfra,
+        ComplianceProfile::None,
+        "http://127.0.0.1:4318",
+        DestinationKind::OtlpCollector,
+        &[],
+        |_| None,
+    )
+    .expect("validated loopback HTTP");
+    let validated_grpc = validate_destination_with_proxy_env(
+        &TelemetryPerimeter::SharedInfra,
+        ComplianceProfile::None,
+        "http://127.0.0.1:4317",
+        DestinationKind::OtlpCollector,
+        &[],
+        |_| None,
+    )
+    .expect("validated loopback gRPC");
+    let projection = Arc::new(AllowlistProjection::new(
+        Scrubber::new(ScrubProfile::SecretsDefault).expect("scrubber"),
+    ));
+
+    for tls_opts in &custom_variants {
+        for (otlp, validated) in [
+            (
+                OtlpConfig::http_protobuf("http://127.0.0.1:4318")
+                    .with_tls_options(tls_opts.clone()),
+                &validated_http,
+            ),
+            (
+                OtlpConfig::new("http://127.0.0.1:4317").with_tls_options(tls_opts.clone()),
+                &validated_grpc,
+            ),
+        ] {
+            let mut cfg = TelemetryConfig::offline(
+                "mtls-api",
+                ComplianceProfile::None,
+                TelemetryPerimeter::SharedInfra,
+            );
+            cfg.enable_network = true;
+            cfg.otlp = Some(otlp.clone());
+            assert!(
+                matches!(
+                    cfg.validate(),
+                    Err(TelemetryError::Tls(TlsError::ClientConfigBuild(_)))
+                ),
+                "customized TLS options must fail closed on plaintext http:// in validate()"
+            );
+
+            let provider_err = build_otlp_providers(
+                &otlp,
+                validated,
+                ComplianceProfile::None,
+                Arc::clone(&projection),
+                OtlpServiceIdentity {
+                    service_alias: "mtls-api",
+                    build: "0.1.0",
+                    slot: None,
+                    release_digest: None,
+                },
+            )
+            .err()
+            .expect("customized TLS options must fail closed in build_otlp_providers()");
+            assert!(matches!(
+                provider_err,
+                TelemetryError::Tls(TlsError::ClientConfigBuild(_))
+            ));
+        }
+    }
+
+    // Mixed endpoints (`https://` generic + `http://` signal override) must also fail closed.
+    let mut mixed_cfg = TelemetryConfig::offline(
+        "mtls-api",
+        ComplianceProfile::None,
+        TelemetryPerimeter::SharedInfra,
+    );
+    mixed_cfg.enable_network = true;
+    mixed_cfg.otlp = Some(
+        OtlpConfig::http_protobuf("https://otel.tenant-a.example:4318")
+            .with_logs_endpoint("http://127.0.0.1:4318/v1/logs")
+            .with_only_custom_ca_pem(pki.server_ca_pem.clone()),
+    );
+    assert!(matches!(
+        mixed_cfg.validate(),
+        Err(TelemetryError::Tls(TlsError::ClientConfigBuild(_)))
+    ));
 }
 
 #[test]
@@ -441,11 +659,8 @@ fn pre_network_fail_closed_validation_and_debug_redaction() {
     let pki = TestPki::shared();
 
     // 1. Empty CA with replace_webpki_roots = true fails closed on BOTH HTTP and gRPC pre-network.
-    let empty_ca_opts = ClientTlsOptions {
-        custom_ca_pem: None,
-        replace_webpki_roots: true,
-        client_identity: None,
-    };
+    let mut empty_ca_opts = ClientTlsOptions::default();
+    empty_ca_opts.replace_webpki_roots = true;
     assert_eq!(
         build_aws_lc_client_config_with_options(&[b"http/1.1"], &empty_ca_opts).unwrap_err(),
         TlsError::EmptyCaBundle
@@ -489,7 +704,7 @@ fn pre_network_fail_closed_validation_and_debug_redaction() {
         Err(TlsError::InvalidCaPem(_))
     ));
 
-    // 3. Malformed client cert PEM.
+    // 3. Malformed client cert PEM & client chain intermediate X.509 validation (MF-3).
     let bad_client_cert = ClientTlsOptions::default().with_client_identity(
         ClientTlsIdentity::from_pem(b"not a certificate", pki.client_key_pkcs8_pem.clone()),
     );
@@ -498,7 +713,37 @@ fn pre_network_fail_closed_validation_and_debug_redaction() {
         Err(TlsError::InvalidClientCertPem(_))
     ));
 
-    // 4. Malformed / duplicate client key PEM.
+    let mut corrupt_intermediate_chain = pki.chained_client_cert_pem.clone();
+    corrupt_intermediate_chain
+        .extend_from_slice(b"\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    let corrupt_intermediate_opts =
+        ClientTlsOptions::default().with_client_identity(ClientTlsIdentity::from_pem(
+            corrupt_intermediate_chain,
+            pki.chained_client_key_pem.clone(),
+        ));
+    assert!(
+        matches!(
+            build_aws_lc_client_config_with_options(&[b"h2"], &corrupt_intermediate_opts),
+            Err(TlsError::InvalidClientCertPem(_))
+        ),
+        "[valid_leaf, corrupt_der_intermediate] must fail closed pre-network"
+    );
+
+    // Wrong-order chain `[intermediate, leaf]` must fail closed pre-network (leaf SPKI mismatch).
+    let mut wrong_order_chain = pki.client_intermediate_cert_pem.clone();
+    wrong_order_chain.extend_from_slice(&pki.chained_client_cert_pem);
+    let wrong_order_opts = ClientTlsOptions::default().with_client_identity(
+        ClientTlsIdentity::from_pem(wrong_order_chain, pki.chained_client_key_pem.clone()),
+    );
+    assert!(
+        matches!(
+            build_aws_lc_client_config_with_options(&[b"http/1.1"], &wrong_order_opts),
+            Err(TlsError::InvalidClientIdentity(_))
+        ),
+        "[intermediate, leaf] wrong-order chain must fail closed pre-network"
+    );
+
+    // 4. Malformed / duplicate / encrypted / EC-PARAMETERS client key PEM & RSA PKCS#1 support.
     let bad_client_key = ClientTlsOptions::default().with_client_identity(
         ClientTlsIdentity::from_pem(pki.client_cert_pem.clone(), b"not a key"),
     );
@@ -506,6 +751,41 @@ fn pre_network_fail_closed_validation_and_debug_redaction() {
         build_aws_lc_client_config_with_options(&[b"http/1.1"], &bad_client_key),
         Err(TlsError::InvalidClientKeyPem(_))
     ));
+
+    let encrypted_key_opts =
+        ClientTlsOptions::default().with_client_identity(ClientTlsIdentity::from_pem(
+            pki.client_cert_pem.clone(),
+            pki.encrypted_client_key_pem.clone(),
+        ));
+    assert!(
+        matches!(
+            build_aws_lc_client_config_with_options(&[b"http/1.1"], &encrypted_key_opts),
+            Err(TlsError::InvalidClientKeyPem(_))
+        ),
+        "encrypted PKCS#8 private key must be rejected fail-closed"
+    );
+
+    let ec_params_opts =
+        ClientTlsOptions::default().with_client_identity(ClientTlsIdentity::from_pem(
+            pki.client_cert_pem.clone(),
+            pki.client_key_with_ec_params_pem.clone(),
+        ));
+    assert!(
+        matches!(
+            build_aws_lc_client_config_with_options(&[b"h2"], &ec_params_opts),
+            Err(TlsError::InvalidClientKeyPem(_))
+        ),
+        "auxiliary EC PARAMETERS PEM block must be rejected fail-closed"
+    );
+
+    let rsa_pkcs1_opts = ClientTlsOptions::default()
+        .with_only_custom_ca_pem(pki.server_ca_pem.clone())
+        .with_client_identity(ClientTlsIdentity::from_pem(
+            pki.rsa_client_cert_pem.clone(),
+            pki.rsa_client_key_pkcs1_pem.clone(),
+        ));
+    build_aws_lc_client_config_with_options(&[b"http/1.1"], &rsa_pkcs1_opts)
+        .expect("RSA PKCS#1 client private key must build cleanly with AWS-LC");
 
     let mut duplicate_keys = pki.client_key_pkcs8_pem.clone();
     duplicate_keys.extend_from_slice(&pki.wrong_client_key_pem);

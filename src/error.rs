@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors emitted by `oxi-telemetry` configuration, scrubbing, TLS, and perimeter guards.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TelemetryError {
     /// Failed to compile a custom or built-in scrubbing regex pattern.
     #[error("scrubbing pattern error: {0}")]
@@ -93,6 +94,7 @@ pub enum PerimeterError {
 
 /// TLS provider installation and client configuration errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TlsError {
     /// Another non-AWS-LC process-wide rustls CryptoProvider was already installed.
     #[error("a non-AWS-LC rustls CryptoProvider is already installed as the process default")]

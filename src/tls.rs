@@ -62,8 +62,15 @@ impl Drop for ScrubbedBytes {
 
 /// Client mTLS certificate chain and drop-zeroized private key in PEM format.
 ///
-/// The private key buffer is overwritten with zeroes on drop and is always redacted by
-/// [`fmt::Debug`].
+/// The private key buffer owned by `ClientTlsIdentity` is overwritten with zeroes on drop,
+/// `aws-lc-rs` zeroizes DER key material during loading, and [`fmt::Debug`] always redacts
+/// the private key. When used with OTLP/gRPC, upstream `tonic` copies PEM bytes internally
+/// when constructing `tonic::transport::Identity`.
+///
+/// Only unencrypted `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY` (PKCS#1), and `EC PRIVATE KEY`
+/// (SEC1) blocks are accepted; encrypted private keys (`ENCRYPTED PRIVATE KEY`) and auxiliary
+/// non-key blocks (such as `EC PARAMETERS` emitted by `openssl ecparam` without `-noout`) are
+/// rejected fail-closed.
 #[derive(Clone)]
 pub struct ClientTlsIdentity {
     cert_chain_pem: Vec<u8>,
@@ -126,6 +133,7 @@ impl ClientTlsIdentity {
 /// [`Default::default`] trusts `webpki-roots` only with no client authentication, matching
 /// [`build_aws_lc_client_config`].
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct ClientTlsOptions {
     /// Optional PEM-encoded custom CA certificate bundle.
     pub custom_ca_pem: Option<Vec<u8>>,
@@ -191,8 +199,15 @@ impl ClientTlsOptions {
         self
     }
 
-    /// Validates these TLS options fail-closed (root bundle, PEM syntax, and client certificate
-    /// and key consistency) without opening any network sockets.
+    /// Returns `true` if any custom CA bundle, WebPKI root replacement, or client mTLS identity is
+    /// configured (non-default TLS settings).
+    #[must_use]
+    pub fn is_customized(&self) -> bool {
+        self.custom_ca_pem.is_some() || self.replace_webpki_roots || self.client_identity.is_some()
+    }
+
+    /// Validates these TLS options fail-closed (root bundle, PEM syntax, X.509 chain structure,
+    /// and client certificate/key consistency) without opening any network sockets.
     pub fn validate(&self) -> Result<(), TlsError> {
         let _ = build_aws_lc_client_config_with_options(&[], self)?;
         Ok(())
@@ -204,6 +219,7 @@ fn read_bounded_tls_bytes(path: &Path, kind: &'static str) -> Result<ScrubbedByt
         kind,
         detail: err.to_string(),
     })?;
+    let mut initial_cap = 0usize;
     if let Ok(meta) = file.metadata() {
         if meta.is_dir() {
             return Err(TlsError::TlsFileRead {
@@ -211,16 +227,23 @@ fn read_bounded_tls_bytes(path: &Path, kind: &'static str) -> Result<ScrubbedByt
                 detail: "path is a directory".to_owned(),
             });
         }
-        if meta.is_file() && meta.len() > MAX_TLS_PEM_FILE_BYTES as u64 {
-            return Err(TlsError::TlsFileRead {
-                kind,
-                detail: format!(
-                    "file exceeds maximum allowed size of {MAX_TLS_PEM_FILE_BYTES} bytes"
-                ),
-            });
+        if meta.is_file() {
+            if meta.len() > MAX_TLS_PEM_FILE_BYTES as u64 {
+                return Err(TlsError::TlsFileRead {
+                    kind,
+                    detail: format!(
+                        "file exceeds maximum allowed size of {MAX_TLS_PEM_FILE_BYTES} bytes"
+                    ),
+                });
+            }
+            // Reserve 1 extra byte so `read_to_end` probes EOF without reallocating key memory.
+            initial_cap = usize::try_from(meta.len())
+                .unwrap_or(MAX_TLS_PEM_FILE_BYTES)
+                .min(MAX_TLS_PEM_FILE_BYTES)
+                .saturating_add(1);
         }
     }
-    let mut buf = ScrubbedBytes::new(Vec::new());
+    let mut buf = ScrubbedBytes::new(Vec::with_capacity(initial_cap));
     let limit = (MAX_TLS_PEM_FILE_BYTES as u64).saturating_add(1);
     file.take(limit)
         .read_to_end(buf.as_mut_vec())
@@ -349,6 +372,40 @@ fn parse_single_private_key_pem(pem: &[u8]) -> Result<PrivateKeyDer<'static>, Tl
     Ok(first)
 }
 
+fn build_root_cert_store(options: &ClientTlsOptions) -> Result<rustls::RootCertStore, TlsError> {
+    if options.replace_webpki_roots && options.custom_ca_pem.is_none() {
+        return Err(TlsError::EmptyCaBundle);
+    }
+
+    let mut roots = if options.replace_webpki_roots {
+        rustls::RootCertStore::empty()
+    } else {
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+    };
+
+    if let Some(ca_pem) = &options.custom_ca_pem {
+        if ca_pem.is_empty() || ca_pem.iter().all(u8::is_ascii_whitespace) {
+            return Err(TlsError::EmptyCaBundle);
+        }
+        let certs = parse_certificate_chain_pem(ca_pem).map_err(TlsError::InvalidCaPem)?;
+        let (added, ignored) = roots.add_parsable_certificates(certs);
+        if ignored > 0 {
+            return Err(TlsError::InvalidCaPem(format!(
+                "{ignored} certificate(s) in custom CA bundle failed X.509 parsing"
+            )));
+        }
+        if added == 0 {
+            return Err(TlsError::EmptyCaBundle);
+        }
+    }
+
+    if roots.is_empty() {
+        return Err(TlsError::EmptyCaBundle);
+    }
+
+    Ok(roots)
+}
+
 fn is_aws_lc_provider(provider: &rustls::crypto::CryptoProvider) -> bool {
     let reference = rustls::crypto::aws_lc_rs::default_provider();
     let installed_debug = format!("{provider:?}");
@@ -395,41 +452,14 @@ pub fn build_aws_lc_client_config(
 ///
 /// - When `options` is [`ClientTlsOptions::default`], matches [`build_aws_lc_client_config`]
 ///   (`webpki-roots` only, no client authentication).
-/// - Fails closed on empty CA stores, malformed or unexpected PEM blocks, unparseable CA X.509
-///   certificates, missing or duplicate private keys, or mismatched client certificate/key pairs.
+/// - Fails closed on empty CA stores, malformed or unexpected PEM blocks, unparseable CA or
+///   client-chain X.509 certificates (including intermediates), missing/encrypted/duplicate private
+///   keys, or mismatched client certificate/key pairs.
 pub fn build_aws_lc_client_config_with_options(
     alpn_protocols: &[&[u8]],
     options: &ClientTlsOptions,
 ) -> Result<rustls::ClientConfig, TlsError> {
-    if options.replace_webpki_roots && options.custom_ca_pem.is_none() {
-        return Err(TlsError::EmptyCaBundle);
-    }
-
-    let mut roots = if options.replace_webpki_roots {
-        rustls::RootCertStore::empty()
-    } else {
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
-    };
-
-    if let Some(ca_pem) = &options.custom_ca_pem {
-        if ca_pem.is_empty() || ca_pem.iter().all(u8::is_ascii_whitespace) {
-            return Err(TlsError::EmptyCaBundle);
-        }
-        let certs = parse_certificate_chain_pem(ca_pem).map_err(TlsError::InvalidCaPem)?;
-        let (added, ignored) = roots.add_parsable_certificates(certs);
-        if ignored > 0 {
-            return Err(TlsError::InvalidCaPem(format!(
-                "{ignored} certificate(s) in custom CA bundle failed X.509 parsing"
-            )));
-        }
-        if added == 0 {
-            return Err(TlsError::EmptyCaBundle);
-        }
-    }
-
-    if roots.is_empty() {
-        return Err(TlsError::EmptyCaBundle);
-    }
+    let roots = build_root_cert_store(options)?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
@@ -448,6 +478,13 @@ pub fn build_aws_lc_client_config_with_options(
             }
             let certs = parse_certificate_chain_pem(&identity.cert_chain_pem)
                 .map_err(TlsError::InvalidClientCertPem)?;
+            for (index, cert) in certs.iter().enumerate() {
+                rustls::server::ParsedCertificate::try_from(cert).map_err(|err| {
+                    TlsError::InvalidClientCertPem(format!(
+                        "certificate #{index} in client chain failed X.509 parsing: {err}"
+                    ))
+                })?;
+            }
             let key = parse_single_private_key_pem(identity.private_key_pem.as_slice())?;
             builder
                 .with_client_auth_cert(certs, key)
@@ -465,6 +502,7 @@ pub fn build_aws_lc_client_config_with_options(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -479,6 +517,83 @@ mod tests {
         ))
     }
 
+    fn generate_ephemeral_self_signed_ca_pem(cn: &str, serial: &str) -> Vec<u8> {
+        let dir = unique_temp_path(cn);
+        fs::create_dir_all(&dir).expect("create unit CA dir");
+        let ec_path = dir.join("ca.ec.pem");
+        let key_path = dir.join("ca.key.pem");
+        let crt_path = dir.join("ca.crt.pem");
+        let cnf_path = dir.join("ca.cnf");
+
+        let cnf = format!(
+            "[req]\n\
+             distinguished_name = dn\n\
+             x509_extensions = v3_ca\n\
+             prompt = no\n\
+             \n\
+             [dn]\n\
+             CN = {cn}\n\
+             \n\
+             [v3_ca]\n\
+             basicConstraints = critical, CA:TRUE\n\
+             keyUsage = critical, keyCertSign, cRLSign\n\
+             subjectKeyIdentifier = hash\n"
+        );
+        fs::write(&cnf_path, cnf).expect("write CA config");
+
+        let run = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("run openssl CLI");
+            assert!(
+                out.status.success(),
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            ec_path.to_str().expect("ec path"),
+        ]);
+        run(&[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            ec_path.to_str().expect("ec path"),
+            "-out",
+            key_path.to_str().expect("key path"),
+        ]);
+        run(&[
+            "req",
+            "-new",
+            "-x509",
+            "-sha256",
+            "-key",
+            key_path.to_str().expect("key path"),
+            "-out",
+            crt_path.to_str().expect("crt path"),
+            "-days",
+            "365",
+            "-set_serial",
+            serial,
+            "-config",
+            cnf_path.to_str().expect("cnf path"),
+            "-extensions",
+            "v3_ca",
+        ]);
+        let pem = fs::read(&crt_path).expect("read CA cert PEM");
+        let _ = fs::remove_dir_all(&dir);
+        pem
+    }
+
     #[test]
     fn default_options_match_build_aws_lc_client_config() {
         let cfg = build_aws_lc_client_config(&[b"h2", b"http/1.1"]).expect("default config");
@@ -486,18 +601,60 @@ mod tests {
             cfg.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
-        ClientTlsOptions::default()
+        let default_opts = ClientTlsOptions::default();
+        assert!(!default_opts.is_customized());
+        default_opts
             .validate()
             .expect("default options validate cleanly");
     }
 
     #[test]
+    fn root_cert_store_respects_exclusive_and_additive_custom_ca_modes() {
+        let webpki_count = webpki_roots::TLS_SERVER_ROOTS.len();
+        let default_roots =
+            build_root_cert_store(&ClientTlsOptions::default()).expect("default roots");
+        assert_eq!(default_roots.len(), webpki_count);
+
+        let ca_one = generate_ephemeral_self_signed_ca_pem("unit-ca-one", "11");
+        let exclusive = ClientTlsOptions::default().with_only_custom_ca_pem(ca_one.clone());
+        assert!(exclusive.is_customized());
+        let exclusive_roots = build_root_cert_store(&exclusive).expect("exclusive custom CA roots");
+        assert_eq!(
+            exclusive_roots.len(),
+            1,
+            "replace_webpki_roots = true must trust ONLY custom CA roots"
+        );
+
+        let additive = ClientTlsOptions::default().with_custom_ca_pem(ca_one.clone());
+        assert!(additive.is_customized());
+        let additive_roots = build_root_cert_store(&additive).expect("additive custom CA roots");
+        assert_eq!(
+            additive_roots.len(),
+            webpki_count + 1,
+            "replace_webpki_roots = false must append custom CA to webpki-roots"
+        );
+
+        let ca_two = generate_ephemeral_self_signed_ca_pem("unit-ca-two", "12");
+        let mut bundle = ca_one;
+        bundle.extend_from_slice(&ca_two);
+        let exclusive_bundle_roots = build_root_cert_store(
+            &ClientTlsOptions::default().with_only_custom_ca_pem(bundle.as_slice()),
+        )
+        .expect("exclusive multi-CA bundle");
+        assert_eq!(exclusive_bundle_roots.len(), 2);
+        let additive_bundle_roots =
+            build_root_cert_store(&ClientTlsOptions::default().with_custom_ca_pem(bundle))
+                .expect("additive multi-CA bundle");
+        assert_eq!(additive_bundle_roots.len(), webpki_count + 2);
+    }
+
+    #[test]
     fn replace_webpki_roots_without_custom_ca_fails_closed() {
         let opts = ClientTlsOptions {
-            custom_ca_pem: None,
             replace_webpki_roots: true,
-            client_identity: None,
+            ..ClientTlsOptions::default()
         };
+        assert!(opts.is_customized());
         assert_eq!(
             build_aws_lc_client_config_with_options(&[], &opts).unwrap_err(),
             TlsError::EmptyCaBundle
@@ -533,18 +690,17 @@ mod tests {
             Err(TlsError::InvalidCaPem(_))
         ));
 
+        let valid_ca_cert = generate_ephemeral_self_signed_ca_pem("unit-client-chain", "13");
         let key_canary = "secretKeySentinelPayload9876543210";
         let malformed_key = format!("-----BEGIN {}-----\n{key_canary}\n", "PRIVATE KEY");
-        let id = ClientTlsIdentity::from_pem(
-            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-            malformed_key.as_bytes(),
-        );
+        let id = ClientTlsIdentity::from_pem(valid_ca_cert.clone(), malformed_key.as_bytes());
         let debug_id = format!("{id:?}");
         assert!(debug_id.contains("<redacted>"));
         assert!(!debug_id.contains(key_canary));
         assert!(!debug_id.contains("PRIVATE KEY"));
 
         let opts = ClientTlsOptions::default().with_client_identity(id);
+        assert!(opts.is_customized());
         let debug_opts = format!("{opts:?}");
         assert!(debug_opts.contains("<redacted>"));
         assert!(!debug_opts.contains(key_canary));
@@ -556,6 +712,17 @@ mod tests {
             !err.to_string().contains(key_canary),
             "error must never leak raw key bytes: {err}"
         );
+
+        let mut corrupt_intermediate_chain = valid_ca_cert;
+        corrupt_intermediate_chain
+            .extend_from_slice(b"\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        let bad_chain_opts = ClientTlsOptions::default().with_client_identity(
+            ClientTlsIdentity::from_pem(corrupt_intermediate_chain, malformed_key.as_bytes()),
+        );
+        assert!(matches!(
+            build_aws_lc_client_config_with_options(&[], &bad_chain_opts),
+            Err(TlsError::InvalidClientCertPem(_))
+        ));
     }
 
     #[test]

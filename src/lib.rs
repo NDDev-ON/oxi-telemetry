@@ -112,6 +112,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// Complete validated configuration for initializing `oxi-telemetry`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TelemetryConfig {
     /// Bounded service alias (`[a-z0-9][a-z0-9._-]{0,63}`).
     pub service_alias: String,
@@ -255,7 +256,7 @@ impl TelemetryConfig {
                     self.compliance,
                     &self.transfer_decisions,
                 )?;
-                otlp_cfg.tls.validate()?;
+                otlp::validate_otlp_tls_for_endpoints(&otlp_cfg.tls, &endpoints)?;
                 let primary = if let Some(first) = endpoints.first() {
                     Some(first.clone())
                 } else if !otlp_cfg.endpoint.trim().is_empty() {

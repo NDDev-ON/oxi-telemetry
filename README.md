@@ -82,10 +82,10 @@ fn configure_mtls_otlp(
 
 `OtlpConfig::from_env()` also honors the standard OpenTelemetry TLS file environment variables:
 
-- `OTEL_EXPORTER_OTLP_CERTIFICATE` — path to a custom PEM CA bundle (loaded in addition to `webpki-roots`).
+- `OTEL_EXPORTER_OTLP_CERTIFICATE` — path to a custom PEM CA bundle, replacing `webpki-roots` with exclusive custom-CA trust (`replace_webpki_roots = true`) per the OpenTelemetry exporter specification. Use `ClientTlsOptions::with_custom_ca_pem` or `with_custom_ca_file` programmatically when additive trust alongside `webpki-roots` is explicitly desired.
 - `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY` — paths to the client mTLS certificate chain and private key PEM files (both must be set together).
 
-All PEM bundles, certificate chains, private keys, and cert/key pairs are validated fail-closed before any network activity, file reads are capped at 1 MiB (`MAX_TLS_PEM_FILE_BYTES`), private key memory is zeroized on drop, and `Debug` output redacts key material.
+All PEM bundles, certificate chains (including intermediate X.509 certificates), private keys, and cert/key pairs are validated fail-closed before any network activity; configuring custom TLS options against plaintext `http://` destinations also fails closed. File reads are capped at 1 MiB (`MAX_TLS_PEM_FILE_BYTES`), non-key PEM blocks (such as `EC PARAMETERS`) and encrypted private keys (`ENCRYPTED PRIVATE KEY`) are rejected, `Debug` output redacts key material, and drop-zeroing applies to `oxi-telemetry`'s owned `ClientTlsIdentity` buffer and `aws-lc-rs` key loading (upstream `tonic` copies PEM bytes internally when constructing gRPC TLS identities).
 
 ## Development Commands
 

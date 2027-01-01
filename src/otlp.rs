@@ -204,6 +204,7 @@ impl ValidatedOtlpEndpoints {
 
 /// Configuration for OTLP HTTP/protobuf (`http/protobuf`) or gRPC (`grpc`) traces, logs, and metrics export.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OtlpConfig {
     /// Generic OTLP collector endpoint (e.g. `https://otel.tenant-a.example:4318` for HTTP/protobuf
     /// or `https://otel.tenant-a.example:4317` for gRPC).
@@ -331,7 +332,8 @@ impl OtlpConfig {
     ///
     /// - Validates `OTEL_EXPORTER_OTLP_PROTOCOL` (and any signal-specific protocol overrides)
     ///   even when no endpoint is configured, rejecting `http/json` and unknown protocols.
-    /// - Reads optional `OTEL_EXPORTER_OTLP_CERTIFICATE`,
+    /// - Reads optional `OTEL_EXPORTER_OTLP_CERTIFICATE` (exclusive custom CA bundle replacing
+    ///   `webpki-roots` per the OpenTelemetry exporter specification),
     ///   `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, and `OTEL_EXPORTER_OTLP_CLIENT_KEY` file paths
     ///   fail-closed, rejecting half-configured client identities, unreadable/empty/oversized
     ///   files, malformed PEM bundles, and mismatched client certificate/key pairs.
@@ -387,7 +389,7 @@ impl OtlpConfig {
         let mut tls = ClientTlsOptions::default();
         let mut tls_configured = false;
         if let Some(ca_path) = ca_cert_path {
-            tls = tls.with_custom_ca_file(&ca_path)?;
+            tls = tls.with_only_custom_ca_file(&ca_path)?;
             tls_configured = true;
         }
         match (client_cert_path, client_key_path) {
@@ -1356,6 +1358,32 @@ pub fn build_otel_resource(identity: OtlpServiceIdentity<'_>, scrubber: &Scrubbe
     builder.build()
 }
 
+pub(crate) fn validate_otlp_tls_for_endpoints(
+    tls: &ClientTlsOptions,
+    endpoints: &ValidatedOtlpEndpoints,
+) -> Result<(), TelemetryError> {
+    tls.validate()?;
+    if tls.is_customized() {
+        for dest in [
+            endpoints.traces.as_ref(),
+            endpoints.metrics.as_ref(),
+            endpoints.logs.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if dest.scheme != "https" {
+                return Err(TlsError::ClientConfigBuild(format!(
+                    "custom TLS options (custom CA or client mTLS) cannot be used with insecure '{}://' OTLP destination '{}'",
+                    dest.scheme, dest.host
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tonic_tls_for(
     validated: &ValidatedDestination,
     tls: &ClientTlsOptions,
@@ -1363,6 +1391,13 @@ fn tonic_tls_for(
     let _ = build_aws_lc_client_config_with_options(&[b"h2"], tls)?;
 
     if validated.scheme != "https" {
+        if tls.is_customized() {
+            return Err(TlsError::ClientConfigBuild(format!(
+                "custom TLS options (custom CA or client mTLS) cannot be used with insecure '{}://' OTLP destination '{}'",
+                validated.scheme, validated.host
+            ))
+            .into());
+        }
         return Ok(None);
     }
 
@@ -1545,7 +1580,7 @@ pub(crate) fn build_providers(
     projection: Arc<AllowlistProjection>,
     resource: Resource,
 ) -> Result<OtlpProviders, TelemetryError> {
-    config.tls.validate()?;
+    validate_otlp_tls_for_endpoints(&config.tls, validated_endpoints)?;
 
     for dest in [
         validated_endpoints.traces.as_ref(),

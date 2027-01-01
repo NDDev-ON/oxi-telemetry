@@ -54,7 +54,8 @@ impl Drop for TempPemDir {
     }
 }
 
-/// Complete ephemeral test PKI with separate server CA, trusted client CA, and untrusted client CA.
+/// Complete ephemeral test PKI with separate server CA, trusted client CA (plus intermediate CA),
+/// RSA PKCS#1 client identity, encrypted private key, and untrusted client CA.
 pub struct TestPki {
     pub server_ca_pem: Vec<u8>,
     pub server_cert_pem: Vec<u8>,
@@ -63,6 +64,13 @@ pub struct TestPki {
     pub client_cert_pem: Vec<u8>,
     pub client_key_pkcs8_pem: Vec<u8>,
     pub client_key_sec1_pem: Vec<u8>,
+    pub client_key_with_ec_params_pem: Vec<u8>,
+    pub encrypted_client_key_pem: Vec<u8>,
+    pub client_intermediate_cert_pem: Vec<u8>,
+    pub chained_client_cert_pem: Vec<u8>,
+    pub chained_client_key_pem: Vec<u8>,
+    pub rsa_client_cert_pem: Vec<u8>,
+    pub rsa_client_key_pkcs1_pem: Vec<u8>,
     pub wrong_client_cert_pem: Vec<u8>,
     pub wrong_client_key_pem: Vec<u8>,
 }
@@ -110,6 +118,40 @@ impl TestPki {
              extendedKeyUsage = clientAuth\n",
         );
 
+        let client_key_with_ec_params_pem =
+            generate_ec_key_with_params_block(dir, "client-ec-params");
+        let encrypted_client_key_pem =
+            generate_encrypted_pkcs8_key(dir, "client-encrypted", &dir.join("client.key.pem"));
+
+        let (client_intermediate_cert_pem, inter_crt, inter_key) = generate_intermediate_ca(
+            dir,
+            "client-inter",
+            "Test Client Intermediate CA",
+            "210",
+            &client_ca_crt,
+            &client_ca_key,
+        );
+        let (chained_client_cert_pem, chained_client_key_pem, _chained_sec1) = generate_leaf(
+            dir,
+            "chained-client",
+            "chained.tenant-a.example",
+            "211",
+            &inter_crt,
+            &inter_key,
+            "basicConstraints = critical, CA:FALSE\n\
+             keyUsage = critical, digitalSignature\n\
+             extendedKeyUsage = clientAuth\n",
+        );
+
+        let (rsa_client_cert_pem, rsa_client_key_pkcs1_pem) = generate_rsa_pkcs1_leaf(
+            dir,
+            "rsa-client",
+            "rsa-client.tenant-a.example",
+            "221",
+            &client_ca_crt,
+            &client_ca_key,
+        );
+
         let (wrong_client_cert_pem, wrong_client_key_pem, _wrong_sec1) = generate_leaf(
             dir,
             "wrong-client",
@@ -130,6 +172,13 @@ impl TestPki {
             client_cert_pem,
             client_key_pkcs8_pem,
             client_key_sec1_pem,
+            client_key_with_ec_params_pem,
+            encrypted_client_key_pem,
+            client_intermediate_cert_pem,
+            chained_client_cert_pem,
+            chained_client_key_pem,
+            rsa_client_cert_pem,
+            rsa_client_key_pkcs1_pem,
             wrong_client_cert_pem,
             wrong_client_key_pem,
         }
@@ -169,6 +218,50 @@ fn generate_ec_key(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
         "pkcs8", "-topk8", "-nocrypt", "-in", sec1_str, "-out", pkcs8_str,
     ]);
     (pkcs8_path, sec1_path)
+}
+
+fn generate_ec_key_with_params_block(dir: &Path, name: &str) -> Vec<u8> {
+    let out_path = dir.join(format!("{name}.pem"));
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-out",
+        out_path.to_str().expect("ec params path"),
+    ]);
+    let bytes = fs::read(&out_path).expect("read EC key with EC PARAMETERS");
+    assert!(
+        bytes
+            .windows(b"EC PARAMETERS".len())
+            .any(|w| w == b"EC PARAMETERS"),
+        "expected EC PARAMETERS block in generated test fixture"
+    );
+    bytes
+}
+
+fn generate_encrypted_pkcs8_key(dir: &Path, name: &str, source_key: &Path) -> Vec<u8> {
+    let out_path = dir.join(format!("{name}.pem"));
+    run_openssl(&[
+        "pkcs8",
+        "-topk8",
+        "-v2",
+        "aes-256-cbc",
+        "-passout",
+        "pass:test-only-ephemeral",
+        "-in",
+        source_key.to_str().expect("source key path"),
+        "-out",
+        out_path.to_str().expect("encrypted key path"),
+    ]);
+    let bytes = fs::read(&out_path).expect("read encrypted PKCS#8 key");
+    assert!(
+        bytes
+            .windows(b"ENCRYPTED PRIVATE KEY".len())
+            .any(|w| w == b"ENCRYPTED PRIVATE KEY"),
+        "expected ENCRYPTED PRIVATE KEY header in generated test fixture"
+    );
+    bytes
 }
 
 fn generate_ca(dir: &Path, name: &str, cn: &str, serial: &str) -> (Vec<u8>, PathBuf, PathBuf) {
@@ -212,6 +305,72 @@ fn generate_ca(dir: &Path, name: &str, cn: &str, serial: &str) -> (Vec<u8>, Path
     ]);
 
     let cert_pem = fs::read(&crt_path).expect("read CA cert PEM");
+    (cert_pem, crt_path, key_path)
+}
+
+fn generate_intermediate_ca(
+    dir: &Path,
+    name: &str,
+    cn: &str,
+    serial: &str,
+    root_crt: &Path,
+    root_key: &Path,
+) -> (Vec<u8>, PathBuf, PathBuf) {
+    let (key_path, _sec1) = generate_ec_key(dir, name);
+    let csr_path = dir.join(format!("{name}.csr.pem"));
+    let crt_path = dir.join(format!("{name}.crt.pem"));
+    let cnf_path = dir.join(format!("{name}.cnf"));
+
+    let cnf = format!(
+        "[req]\n\
+         distinguished_name = dn\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = {cn}\n\
+         \n\
+         [v3_inter]\n\
+         basicConstraints = critical, CA:TRUE, pathlen:0\n\
+         keyUsage = critical, keyCertSign, cRLSign\n\
+         subjectKeyIdentifier = hash\n"
+    );
+    fs::write(&cnf_path, cnf).expect("write intermediate CA openssl config");
+
+    run_openssl(&[
+        "req",
+        "-new",
+        "-sha256",
+        "-key",
+        key_path.to_str().expect("inter key"),
+        "-out",
+        csr_path.to_str().expect("inter csr"),
+        "-config",
+        cnf_path.to_str().expect("inter cnf"),
+    ]);
+
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-sha256",
+        "-in",
+        csr_path.to_str().expect("inter csr"),
+        "-CA",
+        root_crt.to_str().expect("root crt"),
+        "-CAkey",
+        root_key.to_str().expect("root key"),
+        "-set_serial",
+        serial,
+        "-out",
+        crt_path.to_str().expect("inter crt"),
+        "-days",
+        "365",
+        "-extfile",
+        cnf_path.to_str().expect("inter cnf"),
+        "-extensions",
+        "v3_inter",
+    ]);
+
+    let cert_pem = fs::read(&crt_path).expect("read intermediate CA cert PEM");
     (cert_pem, crt_path, key_path)
 }
 
@@ -280,6 +439,91 @@ fn generate_leaf(
     let pkcs8_pem = fs::read(&key_path).expect("read leaf pkcs8 PEM");
     let sec1_pem = fs::read(&sec1_path).expect("read leaf sec1 PEM");
     (cert_pem, pkcs8_pem, sec1_pem)
+}
+
+fn generate_rsa_pkcs1_leaf(
+    dir: &Path,
+    name: &str,
+    cn: &str,
+    serial: &str,
+    ca_crt: &Path,
+    ca_key: &Path,
+) -> (Vec<u8>, Vec<u8>) {
+    let key_path = dir.join(format!("{name}.pkcs1.pem"));
+    let key_str = key_path.to_str().expect("rsa key path");
+
+    // OpenSSL 3.x requires `-traditional` for PKCS#1 (`RSA PRIVATE KEY`); LibreSSL emits PKCS#1 by default.
+    let traditional = Command::new("openssl")
+        .args(["genrsa", "-traditional", "-out", key_str, "2048"])
+        .output()
+        .expect("run openssl genrsa");
+    if !traditional.status.success() {
+        run_openssl(&["genrsa", "-out", key_str, "2048"]);
+    }
+
+    let key_pem = fs::read(&key_path).expect("read RSA PKCS#1 key PEM");
+    assert!(
+        key_pem
+            .windows(b"RSA PRIVATE KEY".len())
+            .any(|w| w == b"RSA PRIVATE KEY"),
+        "expected PKCS#1 RSA key header in generated test fixture"
+    );
+
+    let csr_path = dir.join(format!("{name}.csr.pem"));
+    let crt_path = dir.join(format!("{name}.crt.pem"));
+    let cnf_path = dir.join(format!("{name}.cnf"));
+
+    let cnf = format!(
+        "[req]\n\
+         distinguished_name = dn\n\
+         prompt = no\n\
+         \n\
+         [dn]\n\
+         CN = {cn}\n\
+         \n\
+         [v3_leaf]\n\
+         basicConstraints = critical, CA:FALSE\n\
+         keyUsage = critical, digitalSignature\n\
+         extendedKeyUsage = clientAuth\n"
+    );
+    fs::write(&cnf_path, cnf).expect("write RSA leaf openssl config");
+
+    run_openssl(&[
+        "req",
+        "-new",
+        "-sha256",
+        "-key",
+        key_str,
+        "-out",
+        csr_path.to_str().expect("rsa csr"),
+        "-config",
+        cnf_path.to_str().expect("rsa cnf"),
+    ]);
+
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-sha256",
+        "-in",
+        csr_path.to_str().expect("rsa csr"),
+        "-CA",
+        ca_crt.to_str().expect("ca crt"),
+        "-CAkey",
+        ca_key.to_str().expect("ca key"),
+        "-set_serial",
+        serial,
+        "-out",
+        crt_path.to_str().expect("rsa crt"),
+        "-days",
+        "365",
+        "-extfile",
+        cnf_path.to_str().expect("rsa cnf"),
+        "-extensions",
+        "v3_leaf",
+    ]);
+
+    let cert_pem = fs::read(&crt_path).expect("read RSA leaf cert PEM");
+    (cert_pem, key_pem)
 }
 
 fn build_server_config(
