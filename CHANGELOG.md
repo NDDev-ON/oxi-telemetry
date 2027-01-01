@@ -2,6 +2,24 @@
 
 All notable changes to `oxi-telemetry` are documented in this file.
 
+## 0.3.0
+
+### Added
+
+- Transport-agnostic W3C Trace Context module (`trace_context`), compiled unconditionally under `default = []` with zero `axum`, `http`, `tower`, or `uuid` dependencies:
+  - Validated `TraceParent` (`parse`, `new`, `with_flags`, `trace_id`, `span_id`, `trace_flags`, `is_sampled`, `to_traceparent`, and duplicate-rejecting case-insensitive `extract_unique` over string or raw UTF-8 byte metadata entries without parsing `tracestate`, `baggage`, or credentials), plus `TRACEPARENT_HEADER_NAME` and `REQUEST_ID_HEADER_NAME`.
+  - Moved `TraceContextHeaders`, `parse_traceparent_trace_id`, and `sanitize_request_id` out of `#[cfg(feature = "axum")]` while preserving identical re-exports at both crate root and `axum_layer`.
+  - Optional `otlp`-gated `TraceParent` helpers (`to_remote_span_context`, `from_span_context`, `to_sanitized_link`, `attach_remote_parent`, `from_active_span`).
+- Standard OpenTelemetry GenAI nonnegative integer token-counter allowlist (`GENAI_NUMERIC_TOKEN_COUNTER_KEYS`, 7 exact canonical lowercase keys: `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.request.max_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_write.input_tokens`, `gen_ai.usage.cache_creation.input_tokens`, `gen_ai.usage.reasoning.output_tokens`) in `Scrubber::is_numeric_token_counter_key` alongside existing legacy aliases, enforcing strict nonnegative integer values only, zero blanket `token` exemption, and caller `extra_scrub_keys` deny precedence.
+- Unconditional redaction of 18 exact (`GENAI_SENSITIVE_EXACT_KEYS`) and 12 trailing-dot prefixed (`GENAI_SENSITIVE_KEY_PREFIXES`) OpenTelemetry GenAI prompt, message, tool, retrieval, memory, and conversation/session keys in `Scrubber::is_sensitive_key` across both `SecretsDefault` and `Strict`.
+- `MAX_SANITIZED_SPAN_LINKS` (`16`) bounding retained correlation links under `ComplianceProfile::None`.
+
+### Changed
+
+- Hardened `ComplianceProfile::None` span-link sanitization in `project_span_data` to drop invalid `SpanContext`s, clear link attributes and `TraceState`, cap retained links at `MAX_SANITIZED_SPAN_LINKS` (`16`), and record dropped links in `DroppedSignalCounters::links_stripped` and `span.links.dropped_count`. `ComplianceProfile::Minimized` and `ComplianceProfile::Strict` keep their 10-field positive allowlist (`ALLOWED_EVENT_FIELDS`) and unconditional span-link stripping unchanged.
+- Updated `ProjectingStderrLayer` to preserve typed nonnegative `i64` values (`u64` narrowed via `i64::try_from`) for allowlisted numeric token-counter keys under `ComplianceProfile::None` only, keeping `Minimized` and `Strict` output unchanged.
+- Updated repository metadata, documentation badges, security advisory URLs, `NOTICE` attribution, and the release workflow repository guard to `NDDev-ON/oxi-telemetry`. Existing `0.2.0` Rust APIs remain source-compatible, and zero third-party dependencies changed.
+
 ## 0.2.0
 
 ### Added
