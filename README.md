@@ -20,7 +20,7 @@ Licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE) and [
 
 | Feature | Provides |
 |---|---|
-| `default = []` | `ComplianceProfile`, `ResidencyRegion`, `TransferDecision`, `ScrubProfile`, `Scrubber`, `AllowlistProjection`, `TelemetryPerimeter`, `ProjectingStderrLayer`, `ServiceIdentity`, `IdentityEnvNames`, `ServiceMetrics` (no-op without `otlp`), `record_action`, panic hook, and AWS-LC `rustls` helpers. |
+| `default = []` | `ComplianceProfile`, `ResidencyRegion`, `TransferDecision`, `ScrubProfile`, `Scrubber`, `AllowlistProjection`, `TelemetryPerimeter`, `ProjectingStderrLayer`, `ServiceIdentity`, `IdentityEnvNames`, `ServiceMetrics` (no-op without `otlp`), `record_action`, panic hook, and AWS-LC `rustls` helpers (`ClientTlsOptions`, `ClientTlsIdentity`). |
 | `otlp` | OTLP/HTTP binary protobuf (`http/protobuf`) and OTLP/gRPC (`grpc`) exporters over AWS-LC TLS, empty-base `Resource`, `ProjectingSpanProcessor`, `ProjectingLogProcessor`, `ProjectingMetricExporter`, `build_allowlist_metric_view`, `ServiceMetrics` recording (`ComplianceProfile::None` only), and partial-success accounting. |
 | `sentry` | Hardened AWS-LC Sentry transport (`.no_proxy()`, no redirects), mandatory `project_sentry_event` and `project_sentry_breadcrumb` hooks, modular `BreadcrumbLayer` + `ErrorLayer` (excluding SDK export failures and `process.panicked`), and Sentry Crons check-in helper. |
 | `axum` | `TelemetryHttpLayer` / `TelemetryHttpService` with `MatchedPath` route templates, W3C `traceparent` / `x-request-id`, probe silence (`/healthz`, `/readyz`), 5xx error classification (`ErrorCategory`), and repeat-failure budget guard (`REPEAT_QUIET`). |
@@ -60,6 +60,32 @@ fn main() -> Result<(), oxi_telemetry::TelemetryError> {
     Ok(())
 }
 ```
+
+## Optional Custom CA Roots & Client mTLS
+
+By default, `oxi-telemetry` uses `rustls` + `aws-lc-rs` with `webpki-roots` and no client certificate. For private PKI collectors or mTLS-enforced OTLP endpoints (`http/protobuf` or `grpc`), configure `ClientTlsOptions` and zeroized `ClientTlsIdentity` on `OtlpConfig`:
+
+```rust,no_run
+use oxi_telemetry::{ClientTlsIdentity, OtlpConfig};
+
+fn configure_mtls_otlp(
+    ca_pem: Vec<u8>,
+    client_cert_pem: Vec<u8>,
+    client_key_pem: Vec<u8>,
+) -> OtlpConfig {
+    let identity = ClientTlsIdentity::from_pem(client_cert_pem, client_key_pem);
+    OtlpConfig::http_protobuf("https://otel.tenant-a.example:4318")
+        .with_only_custom_ca_pem(ca_pem)
+        .with_client_identity(identity)
+}
+```
+
+`OtlpConfig::from_env()` also honors the standard OpenTelemetry TLS file environment variables:
+
+- `OTEL_EXPORTER_OTLP_CERTIFICATE` — path to a custom PEM CA bundle (loaded in addition to `webpki-roots`).
+- `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` and `OTEL_EXPORTER_OTLP_CLIENT_KEY` — paths to the client mTLS certificate chain and private key PEM files (both must be set together).
+
+All PEM bundles, certificate chains, private keys, and cert/key pairs are validated fail-closed before any network activity, file reads are capped at 1 MiB (`MAX_TLS_PEM_FILE_BYTES`), private key memory is zeroized on drop, and `Debug` output redacts key material.
 
 ## Development Commands
 

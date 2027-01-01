@@ -70,7 +70,10 @@ pub use projection::{
 };
 pub use scrub::{ScrubProfile, Scrubber, normalize_for_strict_scrub};
 pub use stderr_layer::ProjectingStderrLayer;
-pub use tls::{TlsProviderStatus, build_aws_lc_client_config, install_aws_lc_provider};
+pub use tls::{
+    ClientTlsIdentity, ClientTlsOptions, MAX_TLS_PEM_FILE_BYTES, TlsProviderStatus,
+    build_aws_lc_client_config, build_aws_lc_client_config_with_options, install_aws_lc_provider,
+};
 
 #[cfg(feature = "axum")]
 pub use axum_layer::{
@@ -82,7 +85,8 @@ pub use otlp::{
     DEFAULT_OTLP_CONNECT_TIMEOUT, DEFAULT_OTLP_EXPORT_TIMEOUT, DEFAULT_OTLP_MAX_BATCH_SIZE,
     DEFAULT_OTLP_MAX_QUEUE_SIZE, DEFAULT_OTLP_METRICS_INTERVAL, DEFAULT_OTLP_SCHEDULED_DELAY,
     DEFAULT_OTLP_SHUTDOWN_TIMEOUT, DroppedSignalCounters, DroppedSignalsSnapshot,
-    MAX_OTLP_RESPONSE_BYTES, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    MAX_OTLP_RESPONSE_BYTES, OTEL_EXPORTER_OTLP_CERTIFICATE, OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+    OTEL_EXPORTER_OTLP_CLIENT_KEY, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
     OTEL_EXPORTER_OTLP_METRICS_PROTOCOL, OTEL_EXPORTER_OTLP_PROTOCOL,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
@@ -251,6 +255,7 @@ impl TelemetryConfig {
                     self.compliance,
                     &self.transfer_decisions,
                 )?;
+                otlp_cfg.tls.validate()?;
                 let primary = if let Some(first) = endpoints.first() {
                     Some(first.clone())
                 } else if !otlp_cfg.endpoint.trim().is_empty() {
