@@ -112,7 +112,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// Complete validated configuration for initializing `oxi-telemetry`.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct TelemetryConfig {
     /// Bounded service alias (`[a-z0-9][a-z0-9._-]{0,63}`).
     pub service_alias: String,

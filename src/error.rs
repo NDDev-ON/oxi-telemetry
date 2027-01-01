@@ -2,7 +2,6 @@ use thiserror::Error;
 
 /// Errors emitted by `oxi-telemetry` configuration, scrubbing, TLS, and perimeter guards.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum TelemetryError {
     /// Failed to compile a custom or built-in scrubbing regex pattern.
     #[error("scrubbing pattern error: {0}")]
