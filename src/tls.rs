@@ -710,7 +710,7 @@ mod tests {
         assert!(matches!(err, TlsError::InvalidClientKeyPem(_)));
         assert!(
             !err.to_string().contains(key_canary),
-            "error must never leak raw key bytes: {err}"
+            "error must never leak raw key bytes"
         );
 
         let mut corrupt_intermediate_chain = valid_ca_cert;
