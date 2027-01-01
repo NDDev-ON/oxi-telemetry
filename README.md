@@ -1,7 +1,7 @@
 # oxi-telemetry
 
-[![CI](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-telemetry/actions/workflows/ci.yaml/badge.svg)](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-telemetry/actions/workflows/ci.yaml)
-[![CodeQL](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-telemetry/actions/workflows/codeql.yaml/badge.svg)](https://github.com/NDDev-Technocracy-OpenNetwork/oxi-telemetry/actions/workflows/codeql.yaml)
+[![CI](https://github.com/NDDev-ON/oxi-telemetry/actions/workflows/ci.yaml/badge.svg)](https://github.com/NDDev-ON/oxi-telemetry/actions/workflows/ci.yaml)
+[![CodeQL](https://github.com/NDDev-ON/oxi-telemetry/actions/workflows/codeql.yaml/badge.svg)](https://github.com/NDDev-ON/oxi-telemetry/actions/workflows/codeql.yaml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Pure-Rust, fail-closed telemetry, compliance scrubbing, allowlist projection, and egress perimeter enforcement SDK.
