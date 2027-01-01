@@ -25,7 +25,7 @@ env:
 
 jobs:
   verify:
-    if: github.event_name == 'workflow_dispatch' || (github.repository == 'NDDev-Technocracy-OpenNetwork/oxi-telemetry' && !github.event.deleted)
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'NDDev-ON/oxi-telemetry' && !github.event.deleted)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

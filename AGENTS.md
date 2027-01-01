@@ -1,4 +1,4 @@
-# Oxi Telemetry (`NDDev-Technocracy-OpenNetwork/oxi-telemetry`)
+# Oxi Telemetry (`NDDev-ON/oxi-telemetry`)
 
 Pure-Rust fail-closed telemetry, compliance scrubbing, allowlist projection, and perimeter enforcement SDK (`Apache-2.0`).
 
