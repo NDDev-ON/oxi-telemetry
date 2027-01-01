@@ -18,8 +18,10 @@
 //!
 //! # Compliance Profiles
 //!
-//! - [`ComplianceProfile::None`]: secret redaction applies; semantic HTTP attributes, built-in
-//!   [`metrics`], trace-link IDs, and [`event_names`] events export normally.
+//! - [`ComplianceProfile::None`]: secret and standard GenAI content/session redaction applies;
+//!   semantic HTTP attributes, allowlisted nonnegative integer GenAI token counters, built-in
+//!   [`metrics`], bounded valid trace-link IDs (attributes and trace state stripped), and
+//!   [`event_names`] events export normally.
 //! - [`ComplianceProfile::Minimized`]: outbound signals keep only [`ALLOWED_EVENT_FIELDS`],
 //!   replace runtime span names, log bodies, span events, messages, and exception values, strip
 //!   `server_name` and `fingerprint`, and keep non-request internal events local to stderr.
@@ -39,6 +41,7 @@ pub mod projection;
 pub mod scrub;
 pub mod stderr_layer;
 pub mod tls;
+pub mod trace_context;
 
 #[cfg(feature = "axum")]
 pub mod axum_layer;
@@ -68,25 +71,33 @@ pub use projection::{
     ProjectedEvent, ProjectedMethod, StatusClass, validate_build, validate_release_digest,
     validate_route_template, validate_service_alias, validate_trace_id,
 };
-pub use scrub::{ScrubProfile, Scrubber, normalize_for_strict_scrub};
+pub use scrub::{
+    GENAI_NUMERIC_TOKEN_COUNTER_KEYS, GENAI_SENSITIVE_EXACT_KEYS, GENAI_SENSITIVE_KEY_PREFIXES,
+    ScrubProfile, Scrubber, normalize_for_strict_scrub,
+};
 pub use stderr_layer::ProjectingStderrLayer;
 pub use tls::{
     ClientTlsIdentity, ClientTlsOptions, MAX_TLS_PEM_FILE_BYTES, TlsProviderStatus,
     build_aws_lc_client_config, build_aws_lc_client_config_with_options, install_aws_lc_provider,
 };
+pub use trace_context::{
+    REQUEST_ID_HEADER_NAME, TRACEPARENT_HEADER_NAME, TraceContextHeaders, TraceParent,
+    parse_traceparent_trace_id, sanitize_request_id,
+};
 
 #[cfg(feature = "axum")]
 pub use axum_layer::{
     PROBE_ROUTES, REQUEST_ID_HEADER, TRACEPARENT_HEADER, TelemetryHttpLayer, TelemetryHttpService,
-    TraceContextHeaders, extract_route_template, parse_traceparent_trace_id, sanitize_request_id,
+    extract_route_template,
 };
 #[cfg(feature = "otlp")]
 pub use otlp::{
     DEFAULT_OTLP_CONNECT_TIMEOUT, DEFAULT_OTLP_EXPORT_TIMEOUT, DEFAULT_OTLP_MAX_BATCH_SIZE,
     DEFAULT_OTLP_MAX_QUEUE_SIZE, DEFAULT_OTLP_METRICS_INTERVAL, DEFAULT_OTLP_SCHEDULED_DELAY,
     DEFAULT_OTLP_SHUTDOWN_TIMEOUT, DroppedSignalCounters, DroppedSignalsSnapshot,
-    MAX_OTLP_RESPONSE_BYTES, OTEL_EXPORTER_OTLP_CERTIFICATE, OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
-    OTEL_EXPORTER_OTLP_CLIENT_KEY, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
+    MAX_OTLP_RESPONSE_BYTES, MAX_SANITIZED_SPAN_LINKS, OTEL_EXPORTER_OTLP_CERTIFICATE,
+    OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE, OTEL_EXPORTER_OTLP_CLIENT_KEY,
+    OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
     OTEL_EXPORTER_OTLP_METRICS_PROTOCOL, OTEL_EXPORTER_OTLP_PROTOCOL,
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,

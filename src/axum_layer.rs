@@ -18,14 +18,19 @@ use crate::identity::ServiceIdentity;
 use crate::metrics::ServiceMetrics;
 use crate::projection::{
     DeploymentSlot, ErrorCategory, LatencyBucket, ProjectedMethod, StatusClass,
-    validate_route_template, validate_service_alias, validate_trace_id,
+    validate_route_template, validate_service_alias,
 };
 use crate::repeat_guard::{Failure, Place, RepeatGuard};
+use crate::trace_context::{REQUEST_ID_HEADER_NAME, TRACEPARENT_HEADER_NAME, TraceParent};
+
+pub use crate::trace_context::{
+    TraceContextHeaders, parse_traceparent_trace_id, sanitize_request_id,
+};
 
 /// Canonical W3C `traceparent` header name.
-pub const TRACEPARENT_HEADER: HeaderName = HeaderName::from_static("traceparent");
+pub const TRACEPARENT_HEADER: HeaderName = HeaderName::from_static(TRACEPARENT_HEADER_NAME);
 /// Canonical `x-request-id` header name.
-pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER_NAME);
 
 /// Health and readiness probe routes kept silent on `GET` and `HEAD` requests.
 ///
@@ -38,129 +43,35 @@ const UNMATCHED_ROUTE: &str = "/<unmatched>";
 /// Standard OpenTelemetry fallback value for unknown HTTP methods or error types.
 const OTHER: &str = "_OTHER";
 
-/// Parsed, credential-free W3C `traceparent` components.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceContextHeaders {
-    /// 32-character lowercase hex W3C trace ID.
-    pub trace_id: String,
-    /// 16-character lowercase hex span ID.
-    pub span_id: String,
-    /// Validated or generated `x-request-id`.
-    pub request_id: String,
-}
-
-impl TraceContextHeaders {
-    /// Formats a valid W3C `traceparent` header value (`00-<trace_id>-<span_id>-01`).
-    #[must_use]
-    pub fn to_traceparent(&self) -> String {
-        self.traceparent_with_sampling(true)
-    }
-
-    fn traceparent_with_sampling(&self, sampled: bool) -> String {
-        format!(
-            "00-{}-{}-0{}",
-            self.trace_id,
-            self.span_id,
-            u8::from(sampled)
-        )
-    }
-}
-
-struct TraceParent {
+struct ResolvedContext {
     trace_id: String,
     span_id: String,
     sampled: bool,
 }
 
-fn request_context(_span: &tracing::Span, parent: Option<TraceParent>) -> TraceParent {
+fn request_context(_span: &tracing::Span, parent: Option<TraceParent>) -> ResolvedContext {
     #[cfg(feature = "otlp")]
     if let Some(active) = otel_request_context(_span, parent.as_ref()) {
-        return active;
+        return ResolvedContext {
+            sampled: active.is_sampled(),
+            trace_id: active.trace_id().to_owned(),
+            span_id: active.span_id().to_owned(),
+        };
     }
 
-    TraceParent {
-        sampled: parent.as_ref().is_none_or(|p| p.sampled),
-        trace_id: parent.map_or_else(generate_trace_id, |p| p.trace_id),
+    ResolvedContext {
+        sampled: parent.as_ref().is_none_or(TraceParent::is_sampled),
+        trace_id: parent.map_or_else(generate_trace_id, |p| p.trace_id().to_owned()),
         span_id: generate_span_id(),
     }
 }
 
-/// Parses a W3C `traceparent` header (`version-traceid-parentid-flags`), returning the validated
-/// 32-char lowercase hex `trace_id` or `None` if malformed.
-#[must_use]
-pub fn parse_traceparent_trace_id(header_value: &str) -> Option<String> {
-    parse_traceparent(header_value).map(|parent| parent.trace_id)
-}
-
-fn parse_traceparent(header_value: &str) -> Option<TraceParent> {
-    let mut parts = header_value.trim().split('-');
-    let version = parts.next()?;
-    let trace_id = parts.next()?;
-    let parent_id = parts.next()?;
-    let flags = parts.next()?;
-    if parts.next().is_some()
-        || version.len() != 2
-        || !version.bytes().all(|b| b.is_ascii_hexdigit())
-        || version.eq_ignore_ascii_case("ff")
-        || trace_id.len() != 32
-        || parent_id.len() != 16
-        || !parent_id.bytes().all(|b| b.is_ascii_hexdigit())
-        || parent_id.bytes().all(|b| b == b'0')
-        || flags.len() != 2
-        || !flags.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(TraceParent {
-        trace_id: validate_trace_id(trace_id)?,
-        span_id: parent_id.to_ascii_lowercase(),
-        sampled: u8::from_str_radix(flags, 16).ok()? & 1 != 0,
-    })
-}
-
 #[cfg(feature = "otlp")]
 fn otel_request_context(span: &tracing::Span, parent: Option<&TraceParent>) -> Option<TraceParent> {
-    use opentelemetry::trace::{
-        SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
-    };
-    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-
-    // Set remote parent before reading active context, never importing baggage or tracestate.
     if let Some(parent) = parent {
-        let remote = SpanContext::new(
-            TraceId::from_hex(&parent.trace_id).ok()?,
-            SpanId::from_hex(&parent.span_id).ok()?,
-            TraceFlags::default().with_sampled(parent.sampled),
-            true,
-            TraceState::default(),
-        );
-        let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(remote));
+        let _ = parent.attach_remote_parent(span);
     }
-    let cx = span.context();
-    let active = cx.span();
-    let sc = active.span_context();
-    (sc.is_valid() && !sc.is_remote()).then(|| TraceParent {
-        trace_id: sc.trace_id().to_string(),
-        span_id: sc.span_id().to_string(),
-        sampled: sc.is_sampled(),
-    })
-}
-
-/// Validates an incoming `x-request-id` header value (bounded safe ASCII token up to 64 chars).
-#[must_use]
-pub fn sanitize_request_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        Some(trimmed.to_owned())
-    } else {
-        None
-    }
+    TraceParent::from_active_span(span)
 }
 
 fn generate_trace_id() -> String {
@@ -418,12 +329,11 @@ where
             .as_str();
 
         // Parse only safe traceparent / x-request-id; never inspect or propagate credentials/cookies/baggage.
-        let mut parents = req.headers().get_all(&TRACEPARENT_HEADER).iter();
-        let parent = parents
-            .next()
-            .filter(|_| parents.next().is_none())
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_traceparent);
+        let parent = TraceParent::extract_unique(
+            req.headers()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_bytes())),
+        );
 
         let sent_request_id = req
             .headers()
@@ -432,7 +342,7 @@ where
             .and_then(sanitize_request_id);
 
         if is_probe(req.method(), &route_template) {
-            let trace_id = parent.map_or_else(generate_trace_id, |p| p.trace_id);
+            let trace_id = parent.map_or_else(generate_trace_id, |p| p.trace_id().to_owned());
             let ids = TraceContextHeaders {
                 request_id: sent_request_id.unwrap_or_else(|| trace_id.clone()),
                 trace_id,
@@ -470,7 +380,7 @@ where
             otel.status_code = Empty,
         );
 
-        let TraceParent {
+        let ResolvedContext {
             trace_id,
             span_id,
             sampled,
