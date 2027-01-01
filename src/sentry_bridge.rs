@@ -279,11 +279,12 @@ const DEFAULT_FINGERPRINT: &[Cow<'static, str>] = &[Cow::Borrowed("{{ default }}
 /// Mandatory `before_send` sanitizer running [`AllowlistProjection`] + [`Scrubber`] on every
 /// outbound Sentry event before serialization/export.
 ///
-/// Always strips `event.user`, `event.server_name`, cookies, raw request headers/bodies/query
-/// strings, exception and thread stack-frame local variables (`frame.vars`), normalizes unknown
-/// exception types to `"Error"`, strips custom `fingerprint` entries under strict compliance,
-/// sanitizes `transaction`, and replaces free-text messages and exception values under strict
-/// compliance profiles (`Minimized` and `Strict`) or [`crate::ScrubProfile::Strict`].
+/// Always strips `event.user`, `event.server_name`, `contexts.trace` (`SentryContext::Trace`),
+/// cookies, raw request headers/bodies/query strings, exception and thread stack-frame local
+/// variables (`frame.vars`), normalizes unknown exception types to `"Error"`, strips custom
+/// `fingerprint` entries under strict compliance, sanitizes `transaction`, and replaces free-text
+/// messages and exception values under strict compliance profiles (`Minimized` and `Strict`) or
+/// [`crate::ScrubProfile::Strict`].
 #[must_use]
 pub fn project_sentry_event(
     mut event: Event<'static>,
@@ -408,6 +409,12 @@ pub fn project_sentry_event(
 
     let old_contexts = std::mem::take(&mut event.contexts);
     for (k, ctx) in old_contexts {
+        // Unconditionally strip SDK-generated or caller-attached trace contexts across all
+        // compliance profiles so ungrounded trace IDs never conflict with validated W3C
+        // `tags.trace_id`.
+        if k.eq_ignore_ascii_case("trace") || matches!(ctx, SentryContext::Trace(_)) {
+            continue;
+        }
         match ctx {
             SentryContext::Other(map) => {
                 if strict_projection {
@@ -451,8 +458,10 @@ pub fn project_sentry_event(
 }
 
 /// Initializes a hardened Sentry client against an already perimeter-validated [`ValidatedDestination`]
-/// with `send_default_pii = false`, `traces_sample_rate = 0.0`, AWS-LC transport, and mandatory
-/// [`project_sentry_event`] + [`project_sentry_breadcrumb`] hooks.
+/// with `send_default_pii = false`, `traces_sample_rate = 0.0`, an unconditional `traces_sampler`
+/// returning `0.0` (suppressing Sentry transactions even when incoming `sentry-trace` headers carry
+/// `parent_sampled = true`), AWS-LC transport, and mandatory [`project_sentry_event`] +
+/// [`project_sentry_breadcrumb`] hooks.
 pub fn init_sentry_client(
     config: &SentryConfig,
     validated: &ValidatedDestination,
@@ -501,6 +510,7 @@ pub fn init_sentry_client(
         .transport(transport)
         .send_default_pii(false)
         .traces_sample_rate(0.0)
+        .traces_sampler(|_| 0.0)
         .shutdown_timeout(config.shutdown_timeout)
         .before_send(move |event| project_sentry_event(event, &before_send_proj, strict_projection))
         .before_breadcrumb(move |crumb| {
@@ -797,5 +807,83 @@ mod tests {
         assert!(strict_event.extra.is_empty());
         assert!(strict_event.contexts.is_empty());
         assert!(strict_event.breadcrumbs.values.is_empty());
+    }
+
+    #[test]
+    fn project_sentry_event_strips_trace_context_across_all_profiles_and_preserves_valid_trace_id_tag()
+     {
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let default_proj = AllowlistProjection::new(
+            Scrubber::new(ScrubProfile::SecretsDefault).expect("default scrubber"),
+        );
+        let strict_proj =
+            AllowlistProjection::new(Scrubber::new(ScrubProfile::Strict).expect("strict scrubber"));
+
+        let mut custom_trace_map = SentryMap::new();
+        custom_trace_map.insert(
+            "trace_id".to_owned(),
+            SentryValue::String("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+        );
+        let mut eval_map = SentryMap::new();
+        eval_map.insert("tokens_in".to_owned(), json!(128_u64));
+
+        let mut event = Event::default();
+        event
+            .tags
+            .insert("trace_id".to_owned(), trace_id.to_owned());
+        event
+            .contexts
+            .insert("trace".to_owned(), SentryContext::Trace(Box::default()));
+        event.contexts.insert(
+            "custom_trace".to_owned(),
+            SentryContext::Trace(Box::default()),
+        );
+        event
+            .contexts
+            .insert("TRACE".to_owned(), SentryContext::Other(custom_trace_map));
+        event
+            .contexts
+            .insert("eval".to_owned(), SentryContext::Other(eval_map));
+        event
+            .contexts
+            .insert("os".to_owned(), SentryContext::Os(Box::default()));
+
+        // ComplianceProfile::None (`strict_projection = false`): trace contexts stripped, valid
+        // W3C `tags.trace_id` and non-trace contexts preserved.
+        let non_strict =
+            project_sentry_event(event.clone(), &default_proj, false).expect("non-strict event");
+        assert_eq!(
+            non_strict.tags.get("trace_id").map(String::as_str),
+            Some(trace_id)
+        );
+        assert!(!non_strict.contexts.contains_key("trace"));
+        assert!(!non_strict.contexts.contains_key("custom_trace"));
+        assert!(!non_strict.contexts.contains_key("TRACE"));
+        assert!(
+            !non_strict
+                .contexts
+                .values()
+                .any(|ctx| matches!(ctx, SentryContext::Trace(_)))
+        );
+        assert!(non_strict.contexts.contains_key("eval"));
+        assert!(non_strict.contexts.contains_key("os"));
+
+        // Minimized / Strict (`strict_projection = true`): trace contexts and non-allowlisted
+        // contexts stripped, valid W3C `tags.trace_id` preserved.
+        let strict = project_sentry_event(event, &strict_proj, true).expect("strict event");
+        assert_eq!(
+            strict.tags.get("trace_id").map(String::as_str),
+            Some(trace_id)
+        );
+        assert!(!strict.contexts.contains_key("trace"));
+        assert!(!strict.contexts.contains_key("custom_trace"));
+        assert!(!strict.contexts.contains_key("TRACE"));
+        assert!(
+            !strict
+                .contexts
+                .values()
+                .any(|ctx| matches!(ctx, SentryContext::Trace(_)))
+        );
+        assert!(!strict.contexts.contains_key("os"));
     }
 }
