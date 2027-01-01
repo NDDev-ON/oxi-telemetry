@@ -49,57 +49,89 @@ where
     }
 }
 
+enum CollectedField {
+    NonNegInt(i64),
+    Text(String),
+}
+
+impl CollectedField {
+    fn into_text(self) -> String {
+        match self {
+            Self::NonNegInt(n) => n.to_string(),
+            Self::Text(s) => s,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FieldCollector {
     message: Option<String>,
-    fields: BTreeMap<String, String>,
+    fields: BTreeMap<String, CollectedField>,
 }
 
 impl FieldCollector {
-    fn record_pair(&mut self, field: &Field, value: String) {
+    fn record_text(&mut self, field: &Field, value: String) {
         if field.name() == "message" {
             self.message = Some(value);
         } else {
-            self.fields.insert(field.name().to_owned(), value);
+            self.fields
+                .insert(field.name().to_owned(), CollectedField::Text(value));
+        }
+    }
+
+    fn record_non_neg_int(&mut self, field: &Field, value: i64) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields
+                .insert(field.name().to_owned(), CollectedField::NonNegInt(value));
         }
     }
 }
 
 impl Visit for FieldCollector {
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_pair(field, value.to_owned());
+        self.record_text(field, value.to_owned());
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record_pair(field, value.to_string());
+        self.record_text(field, value.to_string());
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record_pair(field, value.to_string());
+        if value >= 0 {
+            self.record_non_neg_int(field, value);
+        } else {
+            self.record_text(field, value.to_string());
+        }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record_pair(field, value.to_string());
+        if let Ok(n) = i64::try_from(value) {
+            self.record_non_neg_int(field, n);
+        } else {
+            self.record_text(field, value.to_string());
+        }
     }
 
     fn record_i128(&mut self, field: &Field, value: i128) {
-        self.record_pair(field, value.to_string());
+        self.record_text(field, value.to_string());
     }
 
     fn record_u128(&mut self, field: &Field, value: u128) {
-        self.record_pair(field, value.to_string());
+        self.record_text(field, value.to_string());
     }
 
     fn record_f64(&mut self, field: &Field, value: f64) {
-        self.record_pair(field, value.to_string());
+        self.record_text(field, value.to_string());
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.record_pair(field, value.to_string());
+        self.record_text(field, value.to_string());
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.record_pair(field, format!("{value:?}"));
+        self.record_text(field, format!("{value:?}"));
     }
 }
 
@@ -184,18 +216,28 @@ impl<W> ProjectingStderrLayer<W> {
         let mut dropped_fields: usize = 0;
         let keep_only_permitted = self.strict_projection && !is_own_callsite(meta);
 
-        for (key, raw_val) in collector.fields {
+        for (key, field_val) in collector.fields {
             if keep_only_permitted {
+                let raw_val = field_val.into_text();
                 if let Some(valid) = self.projection.validate_field(&key, &raw_val) {
                     fields_obj.insert(key, Value::String(valid));
                 } else {
                     dropped_fields += 1;
                 }
             } else {
-                fields_obj.insert(
-                    key.clone(),
-                    Value::String(scrubber.scrub_kv(&key, &raw_val)),
-                );
+                match field_val {
+                    CollectedField::NonNegInt(n)
+                        if !self.strict_projection
+                            && scrubber.is_numeric_token_counter_key(&key) =>
+                    {
+                        fields_obj.insert(key, Value::Number(serde_json::Number::from(n)));
+                    }
+                    other => {
+                        let raw_val = other.into_text();
+                        let scrubbed = scrubber.scrub_kv(&key, &raw_val);
+                        fields_obj.insert(key, Value::String(scrubbed));
+                    }
+                }
             }
         }
 
@@ -237,5 +279,255 @@ where
         let line = self.format_event_line(event, trace_number);
         let mut out = self.writer.make_writer();
         let _ = out.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use serde_json::json;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::scrub::{GENAI_NUMERIC_TOKEN_COUNTER_KEYS, ScrubProfile, Scrubber};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct BufferMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for BufferMakeWriter {
+        type Writer = BufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferWriter(Arc::clone(&self.0))
+        }
+    }
+
+    impl BufferMakeWriter {
+        fn lines(&self) -> Result<Vec<Value>, serde_json::Error> {
+            let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(serde_json::from_str)
+                .collect()
+        }
+    }
+
+    struct ExternalCallsite;
+
+    impl tracing::callsite::Callsite for ExternalCallsite {
+        fn set_interest(&self, _interest: tracing::subscriber::Interest) {}
+
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            &EXTERNAL_META
+        }
+    }
+
+    static EXTERNAL_CALLSITE: ExternalCallsite = ExternalCallsite;
+    static EXTERNAL_META: tracing::Metadata<'static> = tracing::Metadata::new(
+        "gen_ai.usage.recorded",
+        "external_app::chat",
+        tracing::Level::INFO,
+        Some("src/chat.rs"),
+        Some(42),
+        Some("external_app::chat"),
+        tracing::field::FieldSet::new(
+            &[
+                "gen_ai.usage.input_tokens",
+                "gen_ai.prompt",
+                "service_alias",
+            ],
+            tracing::callsite::Identifier(&EXTERNAL_CALLSITE),
+        ),
+        tracing::metadata::Kind::EVENT,
+    );
+
+    #[test]
+    fn non_strict_stderr_layer_emits_non_negative_genai_counters_and_redacts_invalid_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault)?;
+        let sink = BufferMakeWriter::default();
+        let layer = ProjectingStderrLayer::with_writer(
+            Arc::new(AllowlistProjection::new(scrubber)),
+            false,
+            sink.clone(),
+        );
+
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::info!(
+                gen_ai.usage.input_tokens = 120_i64,
+                gen_ai.usage.output_tokens = 42_u64,
+                gen_ai.request.max_tokens = 0_i64,
+                gen_ai.usage.cache_read.input_tokens = 16_u64,
+                gen_ai.usage.cache_write.input_tokens = 8_i64,
+                gen_ai.usage.cache_creation.input_tokens = 4_u64,
+                gen_ai.usage.reasoning.output_tokens = 32_i64,
+                gen_ai.prompt = "secret",
+                api_token = 99_i64,
+                rows = 5_u64,
+                gen_ai.provider.name = "acme",
+                "generation finished"
+            );
+            tracing::info!(gen_ai.usage.input_tokens = 42_u64);
+            tracing::info!(gen_ai.usage.input_tokens = "120");
+            tracing::info!(gen_ai.usage.input_tokens = -1_i64);
+            tracing::info!(gen_ai.usage.input_tokens = 12.0_f64);
+            tracing::info!(gen_ai.usage.input_tokens = u64::MAX);
+            tracing::info!(gen_ai.usage.input_tokens = 120_i128);
+            tracing::info!(gen_ai.usage.input_tokens = 120_u128);
+            tracing::info!(gen_ai.usage.input_tokens = true);
+        });
+
+        let lines = sink.lines()?;
+        assert_eq!(lines.len(), 9);
+
+        let expected_counts: [i64; 7] = [120, 42, 0, 16, 8, 4, 32];
+        for (key, expected) in GENAI_NUMERIC_TOKEN_COUNTER_KEYS.iter().zip(expected_counts) {
+            assert_eq!(
+                lines[0]["fields"][*key].as_i64(),
+                Some(expected),
+                "expected JSON integer for '{key}'"
+            );
+        }
+        assert_eq!(lines[0]["fields"]["gen_ai.prompt"], json!("[REDACTED]"));
+        assert_eq!(lines[0]["fields"]["api_token"], json!("[REDACTED]"));
+        assert_eq!(lines[0]["fields"]["rows"], json!("5"));
+        assert_eq!(lines[0]["fields"]["gen_ai.provider.name"], json!("acme"));
+        assert!(!lines[0].to_string().contains("secret"));
+
+        assert_eq!(lines[1]["fields"]["gen_ai.usage.input_tokens"], json!(42));
+        for line in &lines[2..] {
+            assert_eq!(
+                line["fields"]["gen_ai.usage.input_tokens"],
+                json!("[REDACTED]")
+            );
+        }
+
+        let overridden = Scrubber::with_extensions(
+            ScrubProfile::SecretsDefault,
+            vec!["gen_ai.usage.input_tokens".to_owned()],
+            Vec::new(),
+        )?;
+        let override_sink = BufferMakeWriter::default();
+        let override_layer = ProjectingStderrLayer::with_writer(
+            Arc::new(AllowlistProjection::new(overridden)),
+            false,
+            override_sink.clone(),
+        );
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(override_layer),
+            || {
+                tracing::info!(
+                    gen_ai.usage.input_tokens = 120_i64,
+                    gen_ai.usage.output_tokens = 42_u64
+                );
+            },
+        );
+        let override_lines = override_sink.lines()?;
+        assert_eq!(override_lines.len(), 1);
+        assert_eq!(
+            override_lines[0]["fields"]["gen_ai.usage.input_tokens"],
+            json!("[REDACTED]")
+        );
+        assert_eq!(
+            override_lines[0]["fields"]["gen_ai.usage.output_tokens"],
+            json!(42)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn strict_projection_drops_genai_counters_and_prompt_and_disables_numeric_bypass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input_tokens: i64 = 120;
+        let prompt: &str = "secret prompt text";
+        let service_alias: &str = "chat-api";
+        let values: [Option<&dyn tracing::field::Value>; 3] =
+            [Some(&input_tokens), Some(&prompt), Some(&service_alias)];
+        let value_set = EXTERNAL_META.fields().value_set_all(&values);
+        let external_event = Event::new(&EXTERNAL_META, &value_set);
+
+        let strict_scrubber = Scrubber::new(ScrubProfile::Strict)?;
+        let strict_layer = ProjectingStderrLayer::with_writer(
+            Arc::new(AllowlistProjection::new(strict_scrubber)),
+            true,
+            BufferMakeWriter::default(),
+        );
+        let strict_line = strict_layer.format_event_line(&external_event, None);
+        let strict_parsed: Value = serde_json::from_str(strict_line.trim())?;
+        assert!(
+            strict_parsed["fields"]
+                .get("gen_ai.usage.input_tokens")
+                .is_none()
+        );
+        assert!(strict_parsed["fields"].get("gen_ai.prompt").is_none());
+        assert_eq!(strict_parsed["fields"]["service_alias"], json!("chat-api"));
+        assert_eq!(strict_parsed["dropped_fields"], json!(2));
+        assert!(!strict_line.contains("secret prompt text"));
+
+        // Verify the same external event emits the integer counter under strict_projection = false.
+        let non_strict_layer = ProjectingStderrLayer::with_writer(
+            Arc::new(AllowlistProjection::new(Scrubber::new(
+                ScrubProfile::SecretsDefault,
+            )?)),
+            false,
+            BufferMakeWriter::default(),
+        );
+        let non_strict_line = non_strict_layer.format_event_line(&external_event, None);
+        let non_strict_parsed: Value = serde_json::from_str(non_strict_line.trim())?;
+        assert_eq!(
+            non_strict_parsed["fields"]["gen_ai.usage.input_tokens"],
+            json!(120)
+        );
+        assert_eq!(
+            non_strict_parsed["fields"]["gen_ai.prompt"],
+            json!("[REDACTED]")
+        );
+
+        // Even own callsites under strict_projection = true must not emit raw integer counters.
+        let own_sink = BufferMakeWriter::default();
+        let own_strict_layer = ProjectingStderrLayer::with_writer(
+            Arc::new(AllowlistProjection::new(Scrubber::new(
+                ScrubProfile::Strict,
+            )?)),
+            true,
+            own_sink.clone(),
+        );
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(own_strict_layer),
+            || {
+                tracing::info!(
+                    gen_ai.usage.input_tokens = 120_i64,
+                    gen_ai.prompt = "secret"
+                );
+            },
+        );
+        let own_lines = own_sink.lines()?;
+        assert_eq!(own_lines.len(), 1);
+        assert_eq!(
+            own_lines[0]["fields"]["gen_ai.usage.input_tokens"],
+            json!("[REDACTED]")
+        );
+        assert_eq!(own_lines[0]["fields"]["gen_ai.prompt"], json!("[REDACTED]"));
+
+        Ok(())
     }
 }

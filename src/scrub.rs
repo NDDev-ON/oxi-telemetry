@@ -14,6 +14,64 @@ use crate::error::{ScrubError, TelemetryError};
 /// What stands in the place of free text that may not leave.
 pub(crate) const REPLACED_TEXT: &str = "[REDACTED_FREE_TEXT]";
 
+/// OpenTelemetry GenAI semantic convention token counter keys whose non-negative integer values
+/// may be preserved without redaction.
+///
+/// Matching is strictly case-sensitive and exact (no leading or trailing whitespace). These keys
+/// remain sensitive under [`Scrubber::is_sensitive_key`] so string-only redaction and non-integer
+/// values fail closed to `[REDACTED]`.
+pub const GENAI_NUMERIC_TOKEN_COUNTER_KEYS: [&str; 7] = [
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.output_tokens",
+    "gen_ai.request.max_tokens",
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.cache_write.input_tokens",
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.usage.reasoning.output_tokens",
+];
+
+/// OpenTelemetry GenAI semantic convention attribute keys carrying prompts, completions, messages,
+/// instructions, tool payloads, retrieval context, or session/conversation identifiers that are
+/// unconditionally redacted under all [`ScrubProfile`] modes.
+pub const GENAI_SENSITIVE_EXACT_KEYS: [&str; 18] = [
+    "gen_ai.conversation.id",
+    "gen_ai.realtime_session.id",
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "gen_ai.input.messages",
+    "gen_ai.input.messages_ref",
+    "gen_ai.output.messages",
+    "gen_ai.output.messages_ref",
+    "gen_ai.system_instructions",
+    "gen_ai.system_instructions_ref",
+    "gen_ai.tool.call.arguments",
+    "gen_ai.tool.call.result",
+    "gen_ai.tool.definitions",
+    "gen_ai.retrieval.documents",
+    "gen_ai.memory.records",
+    "gen_ai.prompt.variables",
+    "gen_ai.choice",
+    "gen_ai.content",
+];
+
+/// OpenTelemetry GenAI semantic convention attribute key prefixes whose nested or indexed
+/// attributes carry prompt, completion, message, tool, retrieval, or content payloads and are
+/// unconditionally redacted under all [`ScrubProfile`] modes.
+pub const GENAI_SENSITIVE_KEY_PREFIXES: [&str; 12] = [
+    "gen_ai.prompt.",
+    "gen_ai.completion.",
+    "gen_ai.input.messages.",
+    "gen_ai.output.messages.",
+    "gen_ai.system_instructions.",
+    "gen_ai.tool.call.arguments.",
+    "gen_ai.tool.call.result.",
+    "gen_ai.tool.definitions.",
+    "gen_ai.retrieval.documents.",
+    "gen_ai.memory.records.",
+    "gen_ai.choice.",
+    "gen_ai.content.",
+];
+
 /// Scrubbing rule profile controlling secret and personal-data redaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -497,7 +555,11 @@ impl Scrubber {
             || lower.contains("secret")
             || lower.contains("token")
             || lower.contains("authorization")
-            || lower.contains("cookie");
+            || lower.contains("cookie")
+            || GENAI_SENSITIVE_EXACT_KEYS.contains(&lower.as_str())
+            || GENAI_SENSITIVE_KEY_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix));
 
         if base_sensitive {
             return true;
@@ -539,7 +601,10 @@ impl Scrubber {
     /// Returns `true` if `key` is an exact allowlisted LLM usage token-counter key whose
     /// non-negative integer value may be preserved without redaction.
     ///
-    /// Caller-configured `extra_keys` always take precedence (fail closed).
+    /// Legacy flat keys match case-insensitively after trimming; OpenTelemetry GenAI semantic
+    /// convention keys ([`GENAI_NUMERIC_TOKEN_COUNTER_KEYS`]) require an exact canonical lowercase
+    /// match with no leading or trailing whitespace. Caller-configured `extra_keys` always take
+    /// precedence (fail closed).
     #[must_use]
     pub fn is_numeric_token_counter_key(&self, key: &str) -> bool {
         let lower = key.trim().to_lowercase();
@@ -555,7 +620,7 @@ impl Scrubber {
                 | "output_tokens"
                 | "cache_read_tokens"
                 | "cache_creation_tokens"
-        )
+        ) || GENAI_NUMERIC_TOKEN_COUNTER_KEYS.contains(&key)
     }
 
     /// Redacts secrets and (under [`ScrubProfile::Strict`]) personal identifiers from arbitrary text.
@@ -923,5 +988,191 @@ mod tests {
         )
         .expect_err("malformed regex must fail closed");
         assert!(matches!(regex_err, ScrubError::InvalidPattern { .. }));
+    }
+
+    #[test]
+    fn genai_numeric_token_counters_preserve_only_exact_non_negative_integers()
+    -> Result<(), ScrubError> {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault)?;
+
+        for key in GENAI_NUMERIC_TOKEN_COUNTER_KEYS {
+            assert!(
+                scrubber.is_numeric_token_counter_key(key),
+                "expected GenAI counter allowlist match for '{key}'"
+            );
+            assert!(
+                scrubber.is_sensitive_key(key),
+                "is_sensitive_key must remain true for '{key}'"
+            );
+            assert_eq!(
+                scrubber.scrub_kv(key, "120"),
+                "[REDACTED]",
+                "string-only scrub_kv must fail closed for '{key}'"
+            );
+
+            let valid_json = json!({
+                key: 0_i64,
+                "nested": {
+                    key: 120_i64,
+                    "big": { key: u64::MAX }
+                }
+            });
+            let cleaned = scrubber.scrub_json(&valid_json);
+            assert_eq!(cleaned[key].as_u64(), Some(0));
+            assert_eq!(cleaned["nested"][key].as_u64(), Some(120));
+            assert_eq!(cleaned["nested"]["big"][key].as_u64(), Some(u64::MAX));
+
+            for bad_val in [
+                json!(12.0_f64),
+                json!(12.5_f64),
+                json!(-1_i64),
+                json!("120"),
+                json!(true),
+                json!(null),
+                json!([120]),
+                json!({ "count": 120 }),
+            ] {
+                let mut map = Map::new();
+                map.insert(key.to_owned(), bad_val);
+                let out = scrubber.scrub_json(&Value::Object(map));
+                assert_eq!(
+                    out[key],
+                    json!("[REDACTED]"),
+                    "non-integer value must redact for '{key}'"
+                );
+            }
+        }
+
+        for non_exact in [
+            "GEN_AI.USAGE.INPUT_TOKENS",
+            " gen_ai.usage.input_tokens ",
+            "gen_ai.usage.input_tokens ",
+            " gen_ai.usage.output_tokens",
+            "Gen_Ai.Request.Max_Tokens",
+        ] {
+            assert!(
+                !scrubber.is_numeric_token_counter_key(non_exact),
+                "wrong-case or padded GenAI key must fail closed: '{non_exact}'"
+            );
+            assert!(scrubber.is_sensitive_key(non_exact));
+            let mut map = Map::new();
+            map.insert(non_exact.to_owned(), json!(120_i64));
+            let out = scrubber.scrub_json(&Value::Object(map));
+            assert_eq!(out[non_exact], json!("[REDACTED]"));
+        }
+
+        for non_allowlisted in [
+            "gen_ai.token",
+            "gen_ai.api_token",
+            "gen_ai.usage.tokens",
+            "gen_ai.usage.custom_tokens",
+            "gen_ai.usage.input_tokens.raw",
+            "session_token",
+        ] {
+            assert!(
+                !scrubber.is_numeric_token_counter_key(non_allowlisted),
+                "non-allowlisted token key must fail closed: '{non_allowlisted}'"
+            );
+            assert!(scrubber.is_sensitive_key(non_allowlisted));
+            let mut map = Map::new();
+            map.insert(non_allowlisted.to_owned(), json!(120_i64));
+            let out = scrubber.scrub_json(&Value::Object(map));
+            assert_eq!(out[non_allowlisted], json!("[REDACTED]"));
+        }
+
+        let overridden = Scrubber::with_extensions(
+            ScrubProfile::SecretsDefault,
+            vec![
+                "gen_ai.usage.input_tokens".to_owned(),
+                "GEN_AI.USAGE.OUTPUT_TOKENS".to_owned(),
+            ],
+            Vec::new(),
+        )?;
+        assert!(!overridden.is_numeric_token_counter_key("gen_ai.usage.input_tokens"));
+        assert!(!overridden.is_numeric_token_counter_key("gen_ai.usage.output_tokens"));
+        assert!(overridden.is_numeric_token_counter_key("gen_ai.request.max_tokens"));
+
+        let cleaned = overridden.scrub_json(&json!({
+            "gen_ai.usage.input_tokens": 120_i64,
+            "gen_ai.usage.output_tokens": 42_i64,
+            "gen_ai.request.max_tokens": 512_i64,
+        }));
+        assert_eq!(cleaned["gen_ai.usage.input_tokens"], json!("[REDACTED]"));
+        assert_eq!(cleaned["gen_ai.usage.output_tokens"], json!("[REDACTED]"));
+        assert_eq!(cleaned["gen_ai.request.max_tokens"].as_u64(), Some(512));
+
+        Ok(())
+    }
+
+    #[test]
+    fn genai_sensitive_exact_and_prefixed_keys_redact_unconditionally_under_all_profiles()
+    -> Result<(), ScrubError> {
+        for profile in [ScrubProfile::SecretsDefault, ScrubProfile::Strict] {
+            let scrubber = Scrubber::new(profile)?;
+
+            for key in GENAI_SENSITIVE_EXACT_KEYS {
+                assert!(
+                    scrubber.is_sensitive_key(key),
+                    "exact GenAI key '{key}' must be sensitive under {profile}"
+                );
+                assert!(
+                    scrubber.is_sensitive_key(&key.to_ascii_uppercase()),
+                    "uppercase GenAI key '{key}' must be sensitive under {profile}"
+                );
+                assert_eq!(scrubber.scrub_kv(key, "sensitive-payload"), "[REDACTED]");
+
+                let payload = json!({
+                    key: "sensitive-payload",
+                    "nested": { key: { "role": "user", "content": "secret" } },
+                    "items": [{ key: ["secret-a", "secret-b"] }]
+                });
+                let cleaned = scrubber.scrub_json(&payload);
+                assert_eq!(cleaned[key], json!("[REDACTED]"));
+                assert_eq!(cleaned["nested"][key], json!("[REDACTED]"));
+                assert_eq!(cleaned["items"][0][key], json!("[REDACTED]"));
+            }
+
+            for prefix in GENAI_SENSITIVE_KEY_PREFIXES {
+                let indexed = format!("{prefix}0");
+                let mixed_case = format!("{}0", prefix.to_ascii_uppercase());
+                for variant in [&indexed, &mixed_case] {
+                    assert!(
+                        scrubber.is_sensitive_key(variant),
+                        "prefixed GenAI key '{variant}' must be sensitive under {profile}"
+                    );
+                    assert_eq!(
+                        scrubber.scrub_kv(variant, "sensitive-payload"),
+                        "[REDACTED]"
+                    );
+                    let payload = json!({
+                        variant.as_str(): "sensitive-payload",
+                        "nested": { variant.as_str(): { "text": "secret" } },
+                        "items": [{ variant.as_str(): ["secret"] }]
+                    });
+                    let cleaned = scrubber.scrub_json(&payload);
+                    assert_eq!(cleaned[variant.as_str()], json!("[REDACTED]"));
+                    assert_eq!(cleaned["nested"][variant.as_str()], json!("[REDACTED]"));
+                    assert_eq!(cleaned["items"][0][variant.as_str()], json!("[REDACTED]"));
+                }
+            }
+
+            for benign_key in [
+                "gen_ai.provider.name",
+                "gen_ai.request.model",
+                "gen_ai.operation.name",
+            ] {
+                assert!(
+                    !scrubber.is_sensitive_key(benign_key),
+                    "benign GenAI metadata '{benign_key}' must not be classified as sensitive"
+                );
+                assert_eq!(scrubber.scrub_kv(benign_key, "model-v1"), "model-v1");
+                let scrubbed_secret =
+                    scrubber.scrub_kv(benign_key, "model Authorization: Bearer superSecretToken");
+                assert!(!scrubbed_secret.contains("superSecretToken"));
+                assert!(scrubbed_secret.contains("[REDACTED]"));
+            }
+        }
+
+        Ok(())
     }
 }

@@ -63,6 +63,8 @@ pub const DEFAULT_OTLP_SCHEDULED_DELAY: Duration = Duration::from_secs(5);
 pub const DEFAULT_OTLP_METRICS_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum buffered OTLP/HTTP response body size (4 MiB).
 pub const MAX_OTLP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of sanitized span links retained per span under [`ComplianceProfile::None`].
+pub const MAX_SANITIZED_SPAN_LINKS: usize = 16;
 /// Canonical MIME content type for OTLP/HTTP binary protobuf payloads.
 pub const OTLP_HTTP_CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
 /// Standard resource attribute describing the deployment environment.
@@ -877,13 +879,47 @@ fn project_otel_attribute(
     }
 }
 
+fn sanitize_span_links(links: &mut SpanLinks, counters: &DroppedSignalCounters) {
+    let incoming = std::mem::take(&mut links.links);
+    let mut retained = Vec::with_capacity(incoming.len().min(MAX_SANITIZED_SPAN_LINKS));
+    let mut dropped_links: u32 = 0;
+
+    for mut link in incoming {
+        if !link.span_context.is_valid() || retained.len() >= MAX_SANITIZED_SPAN_LINKS {
+            dropped_links = dropped_links.saturating_add(1);
+            continue;
+        }
+
+        counters.inc_attributes_stripped(link.attributes.len() as u64);
+        link.attributes.clear();
+        let cause = &link.span_context;
+        link.span_context = SpanContext::new(
+            cause.trace_id(),
+            cause.span_id(),
+            cause.trace_flags(),
+            cause.is_remote(),
+            TraceState::default(),
+        );
+        retained.push(link);
+    }
+
+    if dropped_links > 0 {
+        counters.inc_links_stripped(u64::from(dropped_links));
+        links.dropped_count = links.dropped_count.saturating_add(dropped_links);
+    }
+    links.links = retained;
+}
+
 /// Scrubs and projects an OpenTelemetry [`SpanData`] before queuing/exporting.
 ///
 /// Under strict compliance profiles (`Minimized`, `Strict`), replaces runtime-constructed span
-/// names (`Cow::Owned`), strips `span.links`, drops local-only events, replaces span-event names
-/// and error descriptions, and restricts attributes strictly to [`crate::ALLOWED_EVENT_FIELDS`].
-/// Under [`ComplianceProfile::None`], preserves span-link IDs (clearing attributes and trace
-/// state) and scrubs names, events, and attributes through the active [`Scrubber`].
+/// names (`Cow::Owned`), strips all `span.links`, drops local-only events, replaces span-event
+/// names and error descriptions, and restricts attributes strictly to
+/// [`crate::ALLOWED_EVENT_FIELDS`]. Under [`ComplianceProfile::None`], retains up to
+/// [`MAX_SANITIZED_SPAN_LINKS`] valid correlation links with empty attributes and empty
+/// `TraceState` (dropping invalid and excess links and recording them in
+/// `span.links.dropped_count` and [`DroppedSignalCounters`]), and scrubs names, events, and
+/// attributes through the active [`Scrubber`].
 #[must_use]
 pub fn project_span_data(
     mut span: SpanData,
@@ -902,20 +938,7 @@ pub fn project_span_data(
             span.links = SpanLinks::default();
         }
     } else {
-        // Under ComplianceProfile::None, retain trace/span correlation IDs while stripping
-        // arbitrary link attributes and vendor trace state.
-        for link in &mut span.links.links {
-            counters.inc_attributes_stripped(link.attributes.len() as u64);
-            link.attributes.clear();
-            let cause = &link.span_context;
-            link.span_context = SpanContext::new(
-                cause.trace_id(),
-                cause.span_id(),
-                cause.trace_flags(),
-                cause.is_remote(),
-                TraceState::default(),
-            );
-        }
+        sanitize_span_links(&mut span.links, counters);
     }
 
     span.attributes = span
@@ -1832,11 +1855,14 @@ mod tests {
     use std::time::SystemTime;
 
     use opentelemetry::trace::{
-        Event as OtelEvent, SpanContext, SpanId, SpanKind, TraceFlags, TraceId, TraceState,
+        Event as OtelEvent, Link, SpanContext, SpanId, SpanKind, TraceFlags, TraceId, TraceState,
     };
     use opentelemetry_sdk::trace::SpanEvents;
 
-    use crate::scrub::ScrubProfile;
+    use crate::scrub::{
+        GENAI_NUMERIC_TOKEN_COUNTER_KEYS, GENAI_SENSITIVE_EXACT_KEYS, GENAI_SENSITIVE_KEY_PREFIXES,
+        ScrubProfile,
+    };
 
     use super::metric_export::validate_datapoint_attributes;
     use super::*;
@@ -2496,5 +2522,273 @@ mod tests {
             "expected ResponseBodyTooLarge, got: {size_err}"
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn genai_counters_and_sensitive_keys_enforce_fail_closed_scrub_across_otlp_helpers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault)?;
+        let projection = AllowlistProjection::new(scrubber.clone());
+        let counters = DroppedSignalCounters::default();
+        let provider = SdkLoggerProvider::builder().build();
+        let factory = provider.logger("genai-unit-test");
+        let redacted_otel = OtelValue::String("[REDACTED]".into());
+        let redacted_log = AnyValue::String("[REDACTED]".into());
+
+        // All 7 canonical GenAI numeric token counters preserve non-negative i64 values.
+        let mut log_rec = factory.create_log_record();
+        let mut ok_metric_attrs = Vec::new();
+        for (idx, key) in GENAI_NUMERIC_TOKEN_COUNTER_KEYS.iter().enumerate() {
+            let count = (idx as i64) * 10;
+            let cleaned_kv = scrub_otel_key_value(KeyValue::new(*key, count), &scrubber);
+            assert_eq!(cleaned_kv.value, OtelValue::I64(count));
+            log_rec.add_attribute(*key, AnyValue::Int(count));
+            ok_metric_attrs.push(KeyValue::new(*key, count));
+
+            for bad_otel in [
+                KeyValue::new(*key, -1_i64),
+                KeyValue::new(*key, 12.0_f64),
+                KeyValue::new(*key, 12.5_f64),
+                KeyValue::new(*key, "120"),
+                KeyValue::new(*key, true),
+                KeyValue::new(*key, OtelValue::Array(Array::I64(vec![120]))),
+            ] {
+                assert_eq!(
+                    scrub_otel_key_value(bad_otel.clone(), &scrubber).value,
+                    redacted_otel,
+                    "bad OTLP attribute value must redact for '{key}'"
+                );
+                assert!(
+                    validate_datapoint_attributes(std::iter::once(&bad_otel), &projection, false)
+                        .is_err(),
+                    "bad metric datapoint attribute must be blocked for '{key}'"
+                );
+            }
+
+            for bad_log in [
+                AnyValue::Int(-1),
+                AnyValue::Double(12.0),
+                AnyValue::String("120".into()),
+                AnyValue::Boolean(true),
+                AnyValue::ListAny(Box::new(vec![AnyValue::Int(120)])),
+            ] {
+                let mut rec = factory.create_log_record();
+                rec.add_attribute(*key, bad_log);
+                let clean = project_log_record(&rec, &factory, &projection, false, &counters);
+                let got = clean
+                    .attributes_iter()
+                    .find(|(k, _)| k.as_str() == *key)
+                    .map(|(_, v)| v.clone());
+                assert_eq!(got, Some(redacted_log.clone()));
+            }
+        }
+
+        let clean_log = project_log_record(&log_rec, &factory, &projection, false, &counters);
+        let log_attrs: HashMap<String, AnyValue> = clean_log
+            .attributes_iter()
+            .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+            .collect();
+        for (idx, key) in GENAI_NUMERIC_TOKEN_COUNTER_KEYS.iter().enumerate() {
+            assert_eq!(log_attrs.get(*key), Some(&AnyValue::Int((idx as i64) * 10)));
+        }
+        assert!(validate_datapoint_attributes(ok_metric_attrs.iter(), &projection, false).is_ok());
+
+        // Wrong-case, padded, and broad non-allowlisted GenAI token keys fail closed.
+        for bad_key in [
+            "GEN_AI.USAGE.INPUT_TOKENS",
+            " gen_ai.usage.input_tokens ",
+            "gen_ai.token",
+            "gen_ai.api_token",
+            "gen_ai.usage.tokens",
+            "gen_ai.usage.input_tokens.raw",
+        ] {
+            let kv = KeyValue::new(bad_key, 120_i64);
+            assert_eq!(
+                scrub_otel_key_value(kv.clone(), &scrubber).value,
+                redacted_otel
+            );
+            assert!(
+                validate_datapoint_attributes(std::iter::once(&kv), &projection, false).is_err()
+            );
+
+            let mut rec = factory.create_log_record();
+            rec.add_attribute(bad_key, AnyValue::Int(120));
+            let clean = project_log_record(&rec, &factory, &projection, false, &counters);
+            let got = clean
+                .attributes_iter()
+                .find(|(k, _)| k.as_str() == bad_key)
+                .map(|(_, v)| v.clone());
+            assert_eq!(got, Some(redacted_log.clone()));
+        }
+
+        // Caller extra_keys override takes precedence fail-closed.
+        let extra_scrubber = Scrubber::with_extensions(
+            ScrubProfile::SecretsDefault,
+            vec![
+                "gen_ai.usage.input_tokens".to_owned(),
+                "GEN_AI.USAGE.OUTPUT_TOKENS".to_owned(),
+            ],
+            Vec::new(),
+        )?;
+        let extra_proj = AllowlistProjection::new(extra_scrubber.clone());
+        for denied_key in ["gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens"] {
+            let kv = KeyValue::new(denied_key, 120_i64);
+            assert_eq!(
+                scrub_otel_key_value(kv.clone(), &extra_scrubber).value,
+                redacted_otel
+            );
+            assert!(
+                validate_datapoint_attributes(std::iter::once(&kv), &extra_proj, false).is_err()
+            );
+            let mut rec = factory.create_log_record();
+            rec.add_attribute(denied_key, AnyValue::Int(120));
+            let clean = project_log_record(&rec, &factory, &extra_proj, false, &counters);
+            let got = clean
+                .attributes_iter()
+                .find(|(k, _)| k.as_str() == denied_key)
+                .map(|(_, v)| v.clone());
+            assert_eq!(got, Some(redacted_log.clone()));
+        }
+
+        // All 18 exact and 12 prefixed GenAI sensitive keys redact / block under SecretsDefault.
+        let mut sensitive_keys: Vec<String> = GENAI_SENSITIVE_EXACT_KEYS
+            .iter()
+            .map(|k| (*k).to_owned())
+            .collect();
+        for prefix in GENAI_SENSITIVE_KEY_PREFIXES {
+            sensitive_keys.push(format!("{prefix}0"));
+        }
+        sensitive_keys.push("GEN_AI.PROMPT.0".to_owned());
+
+        for key in &sensitive_keys {
+            let kv = KeyValue::new(key.clone(), "sensitive-genai-canary");
+            assert_eq!(
+                scrub_otel_key_value(kv.clone(), &scrubber).value,
+                redacted_otel
+            );
+            assert!(
+                validate_datapoint_attributes(std::iter::once(&kv), &projection, false).is_err()
+            );
+
+            let mut rec = factory.create_log_record();
+            rec.add_attribute(
+                key.clone(),
+                AnyValue::String("sensitive-genai-canary".into()),
+            );
+            let clean = project_log_record(&rec, &factory, &projection, false, &counters);
+            let got = clean
+                .attributes_iter()
+                .find(|(k, _)| k.as_str() == key.as_str())
+                .map(|(_, v)| v.clone());
+            assert_eq!(got, Some(redacted_log.clone()));
+        }
+
+        // Strict projection strips all GenAI counters and sensitive keys unconditionally.
+        let strict_proj = AllowlistProjection::new(Scrubber::new(ScrubProfile::Strict)?);
+        let strict_log = project_log_record(&log_rec, &factory, &strict_proj, true, &counters);
+        assert_eq!(strict_log.attributes_iter().count(), 0);
+        assert!(validate_datapoint_attributes(ok_metric_attrs.iter(), &strict_proj, true).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn project_span_data_sanitizes_and_caps_links_under_none_and_strips_all_under_strict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut span = sample_span(Vec::new(), Vec::new());
+        let state = TraceState::from_key_value([("vendor", "opaque-state")])?;
+
+        // Two invalid links: zero TraceId and zero SpanId.
+        let invalid_trace_ctx = SpanContext::new(
+            TraceId::INVALID,
+            SpanId::from_bytes([1; 8]),
+            TraceFlags::SAMPLED,
+            true,
+            state.clone(),
+        );
+        let invalid_span_ctx = SpanContext::new(
+            TraceId::from_bytes([2; 16]),
+            SpanId::INVALID,
+            TraceFlags::SAMPLED,
+            true,
+            state.clone(),
+        );
+        span.links.links.push(Link::new(
+            invalid_trace_ctx,
+            vec![KeyValue::new("gen_ai.prompt", "invalid-link-secret")],
+            0,
+        ));
+        span.links.links.push(Link::new(
+            invalid_span_ctx,
+            vec![KeyValue::new("api_token", "invalid-link-token")],
+            0,
+        ));
+
+        // Twenty valid links, each carrying secret attributes and vendor TraceState.
+        let mut expected_valid = Vec::new();
+        for idx in 1_u8..=20 {
+            let tid = TraceId::from_bytes([idx; 16]);
+            let sid = SpanId::from_bytes([idx; 8]);
+            let is_remote = idx.is_multiple_of(2);
+            let ctx = SpanContext::new(tid, sid, TraceFlags::SAMPLED, is_remote, state.clone());
+            span.links.links.push(Link::new(
+                ctx,
+                vec![
+                    KeyValue::new("gen_ai.prompt", format!("secret-{idx}")),
+                    KeyValue::new("api_token", format!("tok-{idx}")),
+                ],
+                0,
+            ));
+            expected_valid.push((tid, sid, is_remote));
+        }
+
+        // Under strict_projection = false (ComplianceProfile::None):
+        // drop 2 invalid + 4 excess = 6 dropped links, keep first 16 valid with empty attrs & state.
+        let none_proj = AllowlistProjection::new(Scrubber::new(ScrubProfile::SecretsDefault)?);
+        let none_counters = DroppedSignalCounters::default();
+        let projected_none = project_span_data(span.clone(), &none_proj, false, &none_counters);
+
+        assert_eq!(projected_none.links.links.len(), MAX_SANITIZED_SPAN_LINKS);
+        assert_eq!(projected_none.links.dropped_count, 6);
+        let none_snap = none_counters.snapshot();
+        assert_eq!(none_snap.links_stripped, 6);
+        assert_eq!(
+            none_snap.attributes_stripped,
+            (MAX_SANITIZED_SPAN_LINKS * 2) as u64
+        );
+
+        for (link, (tid, sid, is_remote)) in projected_none
+            .links
+            .links
+            .iter()
+            .zip(expected_valid.iter().take(MAX_SANITIZED_SPAN_LINKS))
+        {
+            assert!(link.span_context.is_valid());
+            assert_eq!(link.span_context.trace_id(), *tid);
+            assert_eq!(link.span_context.span_id(), *sid);
+            assert_eq!(link.span_context.is_remote(), *is_remote);
+            assert!(link.span_context.trace_flags().is_sampled());
+            assert!(link.span_context.trace_state().header().is_empty());
+            assert!(link.attributes.is_empty());
+        }
+
+        // Pre-existing dropped_count is preserved via saturating addition.
+        let mut with_prior_drops = span.clone();
+        with_prior_drops.links.dropped_count = 3;
+        let prior_counters = DroppedSignalCounters::default();
+        let projected_prior =
+            project_span_data(with_prior_drops, &none_proj, false, &prior_counters);
+        assert_eq!(projected_prior.links.dropped_count, 9);
+        assert_eq!(prior_counters.snapshot().links_stripped, 6);
+
+        // Under strict_projection = true (Minimized / Strict): strip all 22 links unchanged.
+        let strict_proj = AllowlistProjection::new(Scrubber::new(ScrubProfile::Strict)?);
+        let strict_counters = DroppedSignalCounters::default();
+        let projected_strict = project_span_data(span, &strict_proj, true, &strict_counters);
+        assert!(projected_strict.links.links.is_empty());
+        assert_eq!(projected_strict.links.dropped_count, 0);
+        assert_eq!(strict_counters.snapshot().links_stripped, 22);
+
+        Ok(())
     }
 }
