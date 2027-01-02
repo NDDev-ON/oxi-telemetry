@@ -1273,7 +1273,7 @@ mod tests {
              gapi_hyphen={gapi_hyphen} pg={scram} session_count=12 status=ok"
         );
         let scrubbed = scrubber.scrub_text(&text);
-        for secret in [
+        for (idx, marker) in [
             "dXNlcjpwYXNz",
             "rawProxyVal",
             "credVal99",
@@ -1285,10 +1285,13 @@ mod tests {
             scram_salt,
             scram_stored,
             scram_server,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !scrubbed.contains(secret),
-                "secret '{secret}' leaked in: {scrubbed}"
+                !scrubbed.contains(marker),
+                "parity marker #{idx} remained after redaction"
             );
         }
         assert!(
@@ -1300,7 +1303,7 @@ mod tests {
         assert_eq!(scrubber.scrub_text(&scrubbed), scrubbed);
 
         // Isolated query-parameter checks prevent auth_header/kv_secret from masking query_secret.
-        for (url, leaked, expected_tail) in [
+        for (idx, (url, marker, expected_tail)) in [
             (
                 "https://example.invalid/cb?keep=ok&session-id=qrySess",
                 "qrySess",
@@ -1316,11 +1319,14 @@ mod tests {
                 "qryProxy",
                 "keep=ok&proxy-authorization=[REDACTED]",
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let scrubbed_url = scrubber.scrub_text(url);
             assert!(
-                !scrubbed_url.contains(leaked),
-                "query secret '{leaked}' leaked in: {scrubbed_url}"
+                !scrubbed_url.contains(marker),
+                "query marker #{idx} remained after redaction"
             );
             assert!(
                 scrubbed_url.contains(expected_tail),
@@ -1331,10 +1337,10 @@ mod tests {
         let scrubbed_qs = scrubber.scrub_query_string(
             "session-id=qrySess&credential=qryCred&proxy-authorization=qryProxy&session_count=3",
         );
-        for leaked in ["qrySess", "qryCred", "qryProxy"] {
+        for (idx, marker) in ["qrySess", "qryCred", "qryProxy"].into_iter().enumerate() {
             assert!(
-                !scrubbed_qs.contains(leaked),
-                "query string secret '{leaked}' leaked in: {scrubbed_qs}"
+                !scrubbed_qs.contains(marker),
+                "query-string marker #{idx} remained after redaction"
             );
         }
         assert!(scrubbed_qs.contains("session_count=3"), "qs={scrubbed_qs}");
@@ -1342,7 +1348,7 @@ mod tests {
         // Exercise json_secret in scrub_text directly across all added JSON string keys.
         let raw_json_text = r#"{"proxy-authorization":"valProxy1","proxy_authorization":"valProxy2","credential":"valCred1","credentials":"valCred2","session":"valSess1","session_id":"valSess2","session-id":"valSess3","sessionid":"valSess4","session_count":4,"status":"ok"}"#;
         let scrubbed_json_text = scrubber.scrub_text(raw_json_text);
-        for leaked in [
+        for (idx, marker) in [
             "valProxy1",
             "valProxy2",
             "valCred1",
@@ -1351,10 +1357,13 @@ mod tests {
             "valSess2",
             "valSess3",
             "valSess4",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !scrubbed_json_text.contains(leaked),
-                "json_secret leaked '{leaked}' in: {scrubbed_json_text}"
+                !scrubbed_json_text.contains(marker),
+                "json marker #{idx} remained after redaction"
             );
         }
         assert!(scrubbed_json_text.contains(r#""session_count":4"#));
