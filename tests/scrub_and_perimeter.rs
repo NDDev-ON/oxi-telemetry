@@ -729,3 +729,92 @@ fn aws_lc_tls_provider_install_and_explicit_client_config_succeed() {
         .expect("explicit AWS-LC ClientConfig must build");
     assert_eq!(client_cfg.alpn_protocols.len(), 2);
 }
+
+#[test]
+fn redaction_parity_covers_refresh_google_scram_proxy_and_session_keys_on_stderr_and_json() {
+    let scrubber = Scrubber::new(ScrubProfile::SecretsDefault).expect("scrubber");
+    let ghr = concat!("ghr_", "aaaa0000bbbb1111cccc2222dddd3333eeee");
+    let gapi = concat!("AIza", "SyAA0000bbbb1111cccc2222dddd3333eee");
+    let scram_salt = "YWFhYWFhYWFhYWFhYWFhYQ==";
+    let scram_stored = "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi";
+    let scram_server = "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2Nj";
+    let scram = format!("SCRAM-SHA-256$4096:{scram_salt}${scram_stored}:{scram_server}");
+    let header_val = concat!("Basic ", "YWFhYWFhYWFhYWFhYWFh");
+
+    // End-to-end ProjectingStderrLayer scenario (real tracing subscriber -> JSON line output).
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for SharedBufWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("lock buf").extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let writer_buf = Arc::clone(&buf);
+    let layer = ProjectingStderrLayer::with_writer(
+        Arc::new(AllowlistProjection::new(scrubber.clone())),
+        false,
+        move || SharedBufWriter(Arc::clone(&writer_buf)),
+    );
+    let subscriber = tracing_subscriber::registry().with(layer);
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            proxy_authorization = header_val,
+            credential = "credSecretCanary",
+            session_id = "sessIdCanary",
+            session_count = 7_u64,
+            "sync ghr={ghr} gapi={gapi} pg={scram}"
+        );
+    });
+
+    let line = String::from_utf8(buf.lock().expect("lock buf").clone()).expect("utf8 stderr json");
+    for forbidden in [
+        ghr,
+        gapi,
+        "SCRAM-SHA-256",
+        scram_salt,
+        scram_stored,
+        scram_server,
+        "YWFhYWFhYWFhYWFhYWFh",
+        "credSecretCanary",
+        "sessIdCanary",
+    ] {
+        assert!(
+            !line.contains(forbidden),
+            "synthetic secret '{forbidden}' leaked into stderr JSON: {line}"
+        );
+    }
+    assert!(line.contains("[REDACTED_TOKEN]"), "line={line}");
+    assert!(line.contains("[REDACTED]"), "line={line}");
+    assert!(
+        line.contains("\"session_count\":\"7\"") || line.contains("\"session_count\":7"),
+        "ordinary technical counter session_count must be preserved: {line}"
+    );
+
+    // Structured JSON scrubbing preserves benign technical metadata while redacting sensitive keys.
+    let payload = json!({
+        "gen_ai.input.messages_ref.0": "ref-canary-0",
+        "gen-ai:output/messages_ref-1": "ref-canary-1",
+        "gen_ai.system_instructions_ref.0": "sys-ref-canary",
+        "gen_ai.usage.input_tokens": 42,
+        "gen_ai.provider.name": "synthetic-provider",
+        "credential": "credSecretCanary",
+        "session_id": "sessIdCanary",
+        "session_count": 7
+    });
+    let scrubbed_json = scrubber.scrub_json(&payload);
+    assert_eq!(scrubbed_json["gen_ai.input.messages_ref.0"], "[REDACTED]");
+    assert_eq!(scrubbed_json["gen-ai:output/messages_ref-1"], "[REDACTED]");
+    assert_eq!(
+        scrubbed_json["gen_ai.system_instructions_ref.0"],
+        "[REDACTED]"
+    );
+    assert_eq!(scrubbed_json["gen_ai.usage.input_tokens"], 42);
+    assert_eq!(scrubbed_json["gen_ai.provider.name"], "synthetic-provider");
+    assert_eq!(scrubbed_json["credential"], "[REDACTED]");
+    assert_eq!(scrubbed_json["session_id"], "[REDACTED]");
+    assert_eq!(scrubbed_json["session_count"], 7);
+}
