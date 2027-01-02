@@ -55,14 +55,17 @@ pub const GENAI_SENSITIVE_EXACT_KEYS: [&str; 18] = [
 ];
 
 /// OpenTelemetry GenAI semantic convention attribute key prefixes whose nested or indexed
-/// attributes carry prompt, completion, message, tool, retrieval, or content payloads and are
-/// unconditionally redacted under all [`ScrubProfile`] modes.
-pub const GENAI_SENSITIVE_KEY_PREFIXES: [&str; 12] = [
+/// attributes carry prompt, completion, message, reference, tool, retrieval, or content payloads
+/// and are unconditionally redacted under all [`ScrubProfile`] modes.
+pub const GENAI_SENSITIVE_KEY_PREFIXES: [&str; 15] = [
     "gen_ai.prompt.",
     "gen_ai.completion.",
     "gen_ai.input.messages.",
+    "gen_ai.input.messages_ref.",
     "gen_ai.output.messages.",
+    "gen_ai.output.messages_ref.",
     "gen_ai.system_instructions.",
+    "gen_ai.system_instructions_ref.",
     "gen_ai.tool.call.arguments.",
     "gen_ai.tool.call.result.",
     "gen_ai.tool.definitions.",
@@ -165,17 +168,17 @@ fn core_patterns() -> Result<&'static CorePatterns, ScrubError> {
             .map_err(|e| e.to_string())?,
             query_secret: compile_builtin(
                 "query_secret",
-                r"(?i)([?&](?:token|access_token|refresh_token|id_token|api[_-]?key|apikey|key|secret|password|passwd|auth|authorization|sig|signature|code|session|session_id|jwt|dsn|cookie)=)([^&\s#\x22']+)",
+                r"(?i)([?&](?:token|access_token|refresh_token|id_token|api[_-]?key|apikey|key|secret|password|passwd|credential|credentials|auth|(?:proxy[_-])?authorization|sig|signature|code|session(?:[_-]?id)?|jwt|dsn|cookie)=)([^&\s#\x22']+)",
             )
             .map_err(|e| e.to_string())?,
             json_secret: compile_builtin(
                 "json_secret",
-                r#"(?i)("(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie|private[_-]?key|dsn|access[_-]?key|secret[_-]?key|refresh[_-]?token|access[_-]?token)"\s*:\s*")[^"]+(")"#,
+                r#"(?i)("(?:password|passwd|secret|token|api[_-]?key|(?:proxy[_-])?authorization|cookie|set-cookie|private[_-]?key|dsn|access[_-]?key|secret[_-]?key|refresh[_-]?token|access[_-]?token|credential|credentials|session(?:[_-]?id)?)"\s*:\s*")[^"]+(")"#,
             )
             .map_err(|e| e.to_string())?,
             auth_header: compile_builtin(
                 "auth_header",
-                r"(?i)(\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token|api[_-]?key|digest|hmac)\s+)?|\bauth\s*[:=]\s*(?:bearer|basic|token|api[_-]?key)\s+)(\S+)",
+                r"(?i)(\b(?:proxy[-_])?authorization\s*[:=]\s*(?:(?:bearer|basic|token|api[_-]?key|digest|hmac)\s+)?|\bauth\s*[:=]\s*(?:bearer|basic|token|api[_-]?key)\s+)(\S+)",
             )
             .map_err(|e| e.to_string())?,
             auth_scheme: compile_builtin(
@@ -185,12 +188,12 @@ fn core_patterns() -> Result<&'static CorePatterns, ScrubError> {
             .map_err(|e| e.to_string())?,
             kv_secret: compile_builtin(
                 "kv_secret",
-                r"(?i)(\b(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|dsn|cookie|set-cookie|access[_-]?key|secret[_-]?key)\s*[:=]\s*)(\S+)",
+                r"(?i)(\b(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|dsn|cookie|set-cookie|access[_-]?key|secret[_-]?key|credential|credentials|session(?:[_-]?id)?)\s*[:=]\s*)(\S+)",
             )
             .map_err(|e| e.to_string())?,
             known_token: compile_builtin(
                 "known_token",
-                r"\b(?:ghp_|github_pat_|gho_|ghu_|ghs_|sntryu_|sntrys_|AGE-SECRET-KEY-[A-Z0-9-]*|sk-[A-Za-z0-9_-]*|xox[baprs]-|AKIA[0-9A-Z]{8,}|v4\.(?:public|local)\.)[A-Za-z0-9_\-.]{6,}\b|\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b",
+                r"\b(?:ghp_|github_pat_|gho_|ghu_|ghs_|ghr_|sntryu_|sntrys_|AGE-SECRET-KEY-[A-Z0-9-]*|sk-[A-Za-z0-9_-]*|xox[baprs]-|AKIA[0-9A-Z]{8,}|v4\.(?:public|local)\.)[A-Za-z0-9_\-.]{6,}\b|\bAIza[0-9A-Za-z_-]{30,}|\bSCRAM-SHA-256\$\d+:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+|\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b",
             )
             .map_err(|e| e.to_string())?,
             email: compile_builtin(
@@ -429,6 +432,46 @@ fn replace_auth_scheme<'a>(
     })
 }
 
+fn is_genai_sep(byte: u8) -> bool {
+    matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+}
+
+fn eq_genai_sep_insensitive(candidate: &str, canonical: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = canonical.as_bytes();
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&ca, &cb)| ca == cb || (is_genai_sep(ca) && is_genai_sep(cb)))
+}
+
+fn starts_with_genai_sep_insensitive(candidate: &str, canonical_prefix: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = canonical_prefix.as_bytes();
+    a.len() >= b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&ca, &cb)| ca == cb || (is_genai_sep(ca) && is_genai_sep(cb)))
+}
+
+fn is_genai_sensitive_key(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    if bytes.len() < 7
+        || !bytes.starts_with(b"gen")
+        || !is_genai_sep(bytes[3])
+        || &bytes[4..6] != b"ai"
+        || !is_genai_sep(bytes[6])
+    {
+        return false;
+    }
+    GENAI_SENSITIVE_EXACT_KEYS
+        .iter()
+        .any(|key| eq_genai_sep_insensitive(lower, key))
+        || GENAI_SENSITIVE_KEY_PREFIXES
+            .iter()
+            .any(|prefix| starts_with_genai_sep_insensitive(lower, prefix))
+}
+
 /// Composable secret and personal-data scrubber supporting [`ScrubProfile::SecretsDefault`]
 /// and [`ScrubProfile::Strict`] with fail-closed custom key and named regex extensions.
 #[derive(Debug, Clone)]
@@ -551,15 +594,18 @@ impl Scrubber {
                 | "access_key"
                 | "secret_key"
                 | "jwt"
+                | "credential"
+                | "credentials"
+                | "session"
+                | "session_id"
+                | "session-id"
+                | "sessionid"
         ) || lower.contains("password")
             || lower.contains("secret")
             || lower.contains("token")
             || lower.contains("authorization")
             || lower.contains("cookie")
-            || GENAI_SENSITIVE_EXACT_KEYS.contains(&lower.as_str())
-            || GENAI_SENSITIVE_KEY_PREFIXES
-                .iter()
-                .any(|prefix| lower.starts_with(prefix));
+            || is_genai_sensitive_key(&lower);
 
         if base_sensitive {
             return true;
@@ -1171,7 +1217,207 @@ mod tests {
                 assert!(!scrubbed_secret.contains("superSecretToken"));
                 assert!(scrubbed_secret.contains("[REDACTED]"));
             }
+
+            // Reference prefixes and [._:/-] separator variants redact unconditionally without
+            // widening canonical numeric token counter allowlisting.
+            for sep_variant in [
+                "gen_ai.input.messages_ref.0",
+                "gen_ai.output.messages_ref.0",
+                "gen_ai.system_instructions_ref.0",
+                "gen_ai_prompt",
+                "gen-ai:prompt:0",
+                "gen/ai/input/messages-ref/0",
+                "gen_ai:realtime-session/id",
+                "gen-ai.tool/call:arguments_0",
+                "GEN-AI:SYSTEM_INSTRUCTIONS_REF-1",
+            ] {
+                assert!(
+                    scrubber.is_sensitive_key(sep_variant),
+                    "GenAI separator variant '{sep_variant}' must be sensitive under {profile}"
+                );
+                assert_eq!(scrubber.scrub_kv(sep_variant, "payload-val"), "[REDACTED]");
+            }
+
+            for non_canonical_counter in [
+                "gen_ai_usage_input_tokens",
+                "gen-ai:usage:output_tokens",
+                "gen_ai/request/max_tokens",
+            ] {
+                assert!(
+                    !scrubber.is_numeric_token_counter_key(non_canonical_counter),
+                    "separator-variant token counter '{non_canonical_counter}' must not bypass exact allowlist"
+                );
+                assert!(scrubber.is_sensitive_key(non_canonical_counter));
+            }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn added_token_and_sensitive_key_parity_scrubs_without_damaging_technical_fields()
+    -> Result<(), ScrubError> {
+        let scrubber = Scrubber::new(ScrubProfile::SecretsDefault)?;
+        let ghr = concat!("ghr_", "aaaa0000bbbb1111cccc2222dddd3333eeee");
+        let gapi = concat!("AIza", "SyAA0000bbbb1111cccc2222dddd3333eee");
+        // Minimum 30-char suffix ending with base64url hyphen ('-') must redact completely.
+        let gapi_hyphen = concat!("AIza", "aaaa0000bbbb1111cccc2222ddddd-");
+        let scram_salt = "YWFhYWFhYWFhYWFhYWFhYQ==";
+        let scram_stored = "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJi";
+        let scram_server = "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2Nj";
+        let scram = format!("SCRAM-SHA-256$4096:{scram_salt}${scram_stored}:{scram_server}");
+
+        let text = format!(
+            "Proxy-Authorization: Basic dXNlcjpwYXNz proxy_authorization=rawProxyVal \
+             credential=credVal99 session_id=sessVal77 ghr={ghr} gapi={gapi} \
+             gapi_hyphen={gapi_hyphen} pg={scram} session_count=12 status=ok"
+        );
+        let scrubbed = scrubber.scrub_text(&text);
+        for (idx, marker) in [
+            "dXNlcjpwYXNz",
+            "rawProxyVal",
+            "credVal99",
+            "sessVal77",
+            ghr,
+            gapi,
+            gapi_hyphen,
+            "SCRAM-SHA-256",
+            scram_salt,
+            scram_stored,
+            scram_server,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !scrubbed.contains(marker),
+                "parity marker #{idx} remained after redaction"
+            );
+        }
+        assert!(
+            scrubbed.contains("gapi_hyphen=[REDACTED_TOKEN] "),
+            "hyphen-terminated AIza key must not leave trailing '-': {scrubbed}"
+        );
+        assert!(scrubbed.contains("session_count=12"));
+        assert!(scrubbed.contains("status=ok"));
+        assert_eq!(scrubber.scrub_text(&scrubbed), scrubbed);
+
+        // Isolated query-parameter checks prevent auth_header/kv_secret from masking query_secret.
+        for (idx, (url, marker, expected_tail)) in [
+            (
+                "https://example.invalid/cb?keep=ok&session-id=qrySess",
+                "qrySess",
+                "keep=ok&session-id=[REDACTED]",
+            ),
+            (
+                "https://example.invalid/cb?keep=ok&credential=qryCred",
+                "qryCred",
+                "keep=ok&credential=[REDACTED]",
+            ),
+            (
+                "https://example.invalid/cb?keep=ok&proxy-authorization=qryProxy",
+                "qryProxy",
+                "keep=ok&proxy-authorization=[REDACTED]",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scrubbed_url = scrubber.scrub_text(url);
+            assert!(
+                !scrubbed_url.contains(marker),
+                "query marker #{idx} remained after redaction"
+            );
+            assert!(
+                scrubbed_url.contains(expected_tail),
+                "expected '{expected_tail}' in url={scrubbed_url}"
+            );
+            assert_eq!(scrubber.scrub_text(&scrubbed_url), scrubbed_url);
+        }
+        let scrubbed_qs = scrubber.scrub_query_string(
+            "session-id=qrySess&credential=qryCred&proxy-authorization=qryProxy&session_count=3",
+        );
+        for (idx, marker) in ["qrySess", "qryCred", "qryProxy"].into_iter().enumerate() {
+            assert!(
+                !scrubbed_qs.contains(marker),
+                "query-string marker #{idx} remained after redaction"
+            );
+        }
+        assert!(scrubbed_qs.contains("session_count=3"), "qs={scrubbed_qs}");
+
+        // Exercise json_secret in scrub_text directly across all added JSON string keys.
+        let raw_json_text = r#"{"proxy-authorization":"valProxy1","proxy_authorization":"valProxy2","credential":"valCred1","credentials":"valCred2","session":"valSess1","session_id":"valSess2","session-id":"valSess3","sessionid":"valSess4","session_count":4,"status":"ok"}"#;
+        let scrubbed_json_text = scrubber.scrub_text(raw_json_text);
+        for (idx, marker) in [
+            "valProxy1",
+            "valProxy2",
+            "valCred1",
+            "valCred2",
+            "valSess1",
+            "valSess2",
+            "valSess3",
+            "valSess4",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !scrubbed_json_text.contains(marker),
+                "json marker #{idx} remained after redaction"
+            );
+        }
+        assert!(scrubbed_json_text.contains(r#""session_count":4"#));
+        assert!(scrubbed_json_text.contains(r#""status":"ok""#));
+        assert_eq!(scrubber.scrub_text(&scrubbed_json_text), scrubbed_json_text);
+
+        assert_eq!(Scrubber::contains_secret_literal(ghr), Some("known_token"));
+        assert_eq!(Scrubber::contains_secret_literal(gapi), Some("known_token"));
+        assert_eq!(
+            Scrubber::contains_secret_literal(gapi_hyphen),
+            Some("known_token")
+        );
+        assert_eq!(
+            Scrubber::contains_secret_literal(&scram),
+            Some("known_token")
+        );
+
+        for sensitive_key in [
+            "proxy-authorization",
+            "proxy_authorization",
+            "credential",
+            "credentials",
+            "session",
+            "session_id",
+            "session-id",
+            "sessionid",
+        ] {
+            assert!(
+                scrubber.is_sensitive_key(sensitive_key),
+                "'{sensitive_key}' must be sensitive"
+            );
+            assert_eq!(scrubber.scrub_kv(sensitive_key, "val-123"), "[REDACTED]");
+        }
+
+        for benign_key in ["session_count", "session_duration_ms", "active_sessions"] {
+            assert!(
+                !scrubber.is_sensitive_key(benign_key),
+                "technical counter '{benign_key}' must not be redacted as sensitive"
+            );
+        }
+
+        let json_payload = json!({
+            "proxy-authorization": "Basic dXNlcjpwYXNz",
+            "credential": "cred-val",
+            "session_id": "sess-123",
+            "session_count": 4,
+            "http_status": 200
+        });
+        let cleaned = scrubber.scrub_json(&json_payload);
+        assert_eq!(cleaned["proxy-authorization"], json!("[REDACTED]"));
+        assert_eq!(cleaned["credential"], json!("[REDACTED]"));
+        assert_eq!(cleaned["session_id"], json!("[REDACTED]"));
+        assert_eq!(cleaned["session_count"], json!(4));
+        assert_eq!(cleaned["http_status"], json!(200));
 
         Ok(())
     }

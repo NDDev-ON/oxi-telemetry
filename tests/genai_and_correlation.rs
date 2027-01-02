@@ -208,8 +208,8 @@ async fn genai_token_counters_and_sensitive_keys_over_otlp_http_under_none() {
     bad_keys_span.end();
     logger.emit(bad_keys_log);
 
-    // 4. All 18 exact and 12 prefixed GenAI sensitive content/session keys must redact with zero
-    // canary bytes on the wire.
+    // 4. All 18 exact and 15 prefixed GenAI sensitive content/reference/session keys plus
+    // separator-normalized variants must redact with zero canary bytes on the wire.
     let mut sensitive_keys: Vec<String> = GENAI_SENSITIVE_EXACT_KEYS
         .iter()
         .map(|k| (*k).to_owned())
@@ -219,6 +219,11 @@ async fn genai_token_counters_and_sensitive_keys_over_otlp_http_under_none() {
     }
     sensitive_keys.push("gen_ai.content.text".to_owned());
     sensitive_keys.push("GEN_AI.PROMPT.0".to_owned());
+    sensitive_keys.push("gen_ai_prompt".to_owned());
+    sensitive_keys.push("gen-ai:input/messages_ref-0".to_owned());
+    sensitive_keys.push("gen/ai/output/messages-ref/1".to_owned());
+    sensitive_keys.push("gen_ai:system_instructions_ref:0".to_owned());
+    sensitive_keys.push("gen-ai:realtime-session:id".to_owned());
 
     let mut sensitive_span = tracer.span_builder("gen_ai.sensitive.all").start(&tracer);
     let mut sensitive_log = logger.create_log_record();
@@ -322,7 +327,7 @@ async fn genai_token_counters_and_sensitive_keys_over_otlp_http_under_none() {
         assert_eq!(bk_log_attrs.get(key), Some(&&redacted));
     }
 
-    // Assert all 18 exact + 12 prefixed GenAI sensitive keys redacted on span and log.
+    // Assert all 18 exact + 15 prefixed + separator-variant GenAI sensitive keys redact on span and log.
     let sens_span = spans
         .iter()
         .find(|s| s.name == "gen_ai.sensitive.all")
@@ -566,6 +571,9 @@ async fn minimized_and_strict_profiles_strip_all_genai_attributes_and_span_links
             "gen_ai.conversation.id",
             "gen_ai.realtime_session.id",
             "gen_ai.input.messages",
+            "gen_ai.input.messages_ref.0",
+            "gen-ai:output/messages_ref-0",
+            "gen_ai.system_instructions_ref.0",
             "gen_ai.tool.call.arguments.0",
         ] {
             span.set_attribute(KeyValue::new(key, "STRICT_GENAI_SECRET_CANARY"));
@@ -622,11 +630,16 @@ async fn minimized_and_strict_profiles_strip_all_genai_attributes_and_span_links
             "span.links must be empty under {compliance}"
         );
         assert!(
-            exported_span
-                .attributes
-                .iter()
-                .all(|kv| !kv.key.starts_with("gen_ai.")),
-            "zero gen_ai.* span attributes may export under {compliance}"
+            exported_span.attributes.iter().all(|kv| {
+                let lower = kv.key.to_ascii_lowercase();
+                !lower.starts_with("gen_ai") && !lower.starts_with("gen-ai")
+            }),
+            "zero gen_ai / separator-variant span attributes may export under {compliance}"
+        );
+        assert_eq!(
+            exported_span.attributes.len(),
+            1,
+            "only allowlisted service_alias span attribute may export under {compliance}"
         );
         assert_eq!(
             attr_map(&exported_span.attributes).get("service_alias"),
@@ -639,11 +652,16 @@ async fn minimized_and_strict_profiles_strip_all_genai_attributes_and_span_links
             .find(|l| l.attributes.iter().any(|kv| kv.key == "service_alias"))
             .expect("projected log");
         assert!(
-            exported_log
-                .attributes
-                .iter()
-                .all(|kv| !kv.key.starts_with("gen_ai.")),
-            "zero gen_ai.* log attributes may export under {compliance}"
+            exported_log.attributes.iter().all(|kv| {
+                let lower = kv.key.to_ascii_lowercase();
+                !lower.starts_with("gen_ai") && !lower.starts_with("gen-ai")
+            }),
+            "zero gen_ai / separator-variant log attributes may export under {compliance}"
+        );
+        assert_eq!(
+            exported_log.attributes.len(),
+            1,
+            "only allowlisted service_alias log attribute may export under {compliance}"
         );
         assert_eq!(
             attr_map(&exported_log.attributes).get("service_alias"),
